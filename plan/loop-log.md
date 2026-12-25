@@ -438,6 +438,20 @@ Next: Round 20 completion (fresh subagent) — หาสาเหตุ double-c
 - Main รันซ้ำ: gofmt/vet/test ทุก package + linux build ผ่านหมด
 - UNVERIFIED: drag-drop/paste บน terminal จริง, presign/delete บน R2 จริง (Fake ล้วน), go test -race รันไม่ได้บนเครื่องนี้ (CGO ปิด) ชดเชยด้วย lock logic + เทสต์ double-execute ขนาน
 Next: Round 21 smoke บน R2 จริง — ใช้ prefix Share/<id> ของไฟล์เทสต์เท่านั้น (แยก approval): โยนไฟล์เล็กเข้า terminal จริง เปิดลิงก์โหลดก่อนหมดอายุ, กด revoke แล้วโหลดซ้ำต้องไม่ได้
+### Round 21 — smoke Share บน R2 จริง (ผู้ใช้อนุมัติ "ทำเลย", แผนล็อกโดย main)
+ขอบเขตที่อนุมัติ: แตะ bucket จริงเฉพาะ object ใต้ Share/<id> ที่โปรแกรม smoke สร้างเอง ห้ามแตะ Skills/ Config/ prefix อื่นเด็ดขาด
+- สร้าง cmd/r2sharesmoke (เก็บไว้รันซ้ำแบบ r2smoke): โหลด .env ผ่าน config.Load เท่านั้น (error บอกชื่อ key ไม่พิมพ์ค่า),
+  fixtures ใน temp: ไฟล์เดี่ยว hello.txt + โฟลเดอร์ proj (a.txt, sub/b.txt, .env และ node_modules/x.js ต้องถูกตัดตาม policy default)
+- เช็คจริง 4 ข้อ: (1) Share ไฟล์เดี่ยว expiry 1h -> GET URL แบบไม่ auth โหลดได้เนื้อหาตรง hash (2) Share โฟลเดอร์ -> โหลด zip ผ่าน URL
+  เปิดดู entry มีเฉพาะไฟล์ที่ควรรวม (3) revoke (Deleter) แล้ว GET ซ้ำต้องไม่ใช่ 200 (4) cleanup ลบ object ที่สร้างเองหมด
+  แล้ว List ยืนยันว่า Share/<id> ของรอบนี้เหลือ 0 — ทุก Delete ต้อง assert key ขึ้นต้น Share/ ก่อนเสมอ
+- Output ของ smoke sanitize เหมือน r2smoke: ห้ามพิมพ์ credential/endpoint/bucket/account และไม่พิมพ์ signed URL เต็มลง log/chat (พิมพ์แค่ key/status/hash match)
+Next: Round 21 dispatch — subagent สร้าง cmd/r2sharesmoke + รันจริง 1 รอบส่งหลักฐาน, main รันซ้ำเองอีก 1 รอบ + อ่านโค้ดตรวจ, ผ่านแล้ว commit test(smoke)+docs ปิด Step 11
+### Round 21 ผล smoke Share บน R2 จริง (main-verified PASS) — ปิด Step 11
+- cmd/r2sharesmoke ใหม่ (เก็บไว้รันซ้ำแบบ r2smoke): share ไฟล์เดี่ยว+โฟลเดอร์ผ่าน share.Service แล้ว GET presigned URL แบบไม่ auth, revoke, cleanup เฉพาะ Share/<id> ของตัวเอง (assert prefix Share/ ก่อน Delete ทุกครั้ง, output sanitize ไม่พิมพ์ signed URL เต็มหรือ credential ใด ๆ)
+- Subagent รันจริง 1 รอบ PASS + main รันอิสระอีก 1 รอบ PASS (exit 0 ทั้งคู่): share-file status 200 hash match, share-folder status 200 entries [proj/a.txt, proj/sub/b.txt] (.env กับ node_modules ถูก policy ตัด), revoke แล้ว GET ได้ 404, cleanup remaining=0 — presigned URL, zip ผ่านลิงก์ และ delete บน R2 จริงใช้ได้จริง
+- UNVERIFIED: drag-drop ผ่าน terminal/TUI จริง (smoke ใช้ share.Service ตรง), runtime Linux, presign อายุระดับ 7 วันบน R2 จริง (รอบนี้ใช้ 1h), object หลัง URL หมดอายุค้างใน bucket ต่อตามดีไซน์รอบแรก (ไม่มี auto-cleanup)
+Next: ผู้ใช้ลองโยนไฟล์จริงเข้า terminal ทดสอบ drag-drop + ลิงก์จริง; งานค้างเดิม Push Config จริงครั้งแรกต้องตรวจ secret ใน opencode เองก่อน + approve แยก; auto-cleanup object หมดอายุถ้าต้องการเป็นงานแยก
 
 
 
