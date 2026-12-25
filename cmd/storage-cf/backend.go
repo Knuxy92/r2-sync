@@ -15,6 +15,7 @@ import (
 	"storage-cf/internal/customcfg"
 	"storage-cf/internal/localtree"
 	"storage-cf/internal/remote"
+	"storage-cf/internal/share"
 	"storage-cf/internal/syncengine"
 	"storage-cf/internal/tuishell"
 )
@@ -29,13 +30,14 @@ type backend struct {
 	homeEntries []tuishell.HomeEntry
 	cfg         *config.Config
 	envPath     string
+	sharePolicy customcfg.SharePolicy
 }
 
 var _ tuishell.Backend = (*backend)(nil)
 
 var errR2NotConfigured = errors.New("R2 not configured")
 
-func newBackend(syncer *syncengine.Syncer, roots []config.Root, homeEntries []tuishell.HomeEntry, homeDir string, cfg *config.Config, envPath string) *backend {
+func newBackend(syncer *syncengine.Syncer, roots []config.Root, homeEntries []tuishell.HomeEntry, homeDir string, cfg *config.Config, envPath string, sharePolicy customcfg.SharePolicy) *backend {
 	return &backend{
 		syncer:      syncer,
 		roots:       roots,
@@ -43,6 +45,7 @@ func newBackend(syncer *syncengine.Syncer, roots []config.Root, homeEntries []tu
 		homeEntries: homeEntries,
 		cfg:         cfg,
 		envPath:     envPath,
+		sharePolicy: sharePolicy,
 	}
 }
 
@@ -422,4 +425,56 @@ func opResult(res syncengine.Result) tuishell.OpResult {
 		Failed:      res.Failed,
 		FailedPaths: res.FailedPaths,
 	}
+}
+
+func (b *backend) Share(ctx context.Context, path string, expiry time.Duration, onProgress func(tuishell.ShareProgressDTO)) (tuishell.ShareResultDTO, error) {
+	if len(b.missingKeys()) > 0 {
+		return tuishell.ShareResultDTO{}, errR2NotConfigured
+	}
+	if b == nil || b.syncer == nil {
+		return tuishell.ShareResultDTO{}, errors.New("backend: nil syncer")
+	}
+	if b.syncer.Remote == nil {
+		return tuishell.ShareResultDTO{}, errors.New("backend: nil remote")
+	}
+	svc := share.Service{Remote: b.syncer.Remote, Policy: b.sharePolicy}
+	res, err := svc.Share(ctx, path, expiry, func(ev share.ProgressEvent) {
+		if onProgress != nil {
+			onProgress(tuishell.ShareProgressDTO{RelPath: ev.RelPath, Done: ev.Done, Total: ev.Total})
+		}
+	})
+	if err != nil {
+		return tuishell.ShareResultDTO{}, b.errOut(err)
+	}
+	return tuishell.ShareResultDTO{
+		URL:       res.URL,
+		Key:       res.Key,
+		ExpiresAt: res.ExpiresAt,
+		Files:     res.Files,
+		Bytes:     res.Bytes,
+		Skipped:   res.Skipped,
+	}, nil
+}
+
+func (b *backend) DeleteShare(ctx context.Context, key string) error {
+	if len(b.missingKeys()) > 0 {
+		return errR2NotConfigured
+	}
+	if !strings.HasPrefix(key, "Share/") {
+		return fmt.Errorf("backend: refusing to delete non-share key %q", key)
+	}
+	if b == nil || b.syncer == nil {
+		return errors.New("backend: nil syncer")
+	}
+	if b.syncer.Remote == nil {
+		return errors.New("backend: nil remote")
+	}
+	deleter, ok := b.syncer.Remote.(remote.Deleter)
+	if !ok {
+		return errors.New("backend: remote does not support delete")
+	}
+	if err := deleter.Delete(ctx, key); err != nil {
+		return b.errOut(err)
+	}
+	return nil
 }

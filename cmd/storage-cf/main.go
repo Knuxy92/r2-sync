@@ -46,6 +46,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	sharePolicy, err := customcfg.ResolveShare(customFile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -53,7 +58,7 @@ func main() {
 	}
 	resolved := customcfg.Resolve(customFile, homeDir, []string{"Skills", "Config"})
 	roots, homeEntries := assembleRoots(builtin, resolved, homeDir)
-	b := newBackend(syncer, roots, homeEntries, homeDir, cfg, envPath)
+	b := newBackend(syncer, roots, homeEntries, homeDir, cfg, envPath, sharePolicy)
 	model := tuishell.New(b)
 	if _, err := tea.NewProgram(model).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)

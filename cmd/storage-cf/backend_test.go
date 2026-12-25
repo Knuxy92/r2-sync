@@ -62,7 +62,11 @@ func setupBackend(t *testing.T) (*backend, *syncengine.Syncer, string, []config.
 	roots, entries := assembleRoots(builtin, resolved, home)
 	syncer := syncengine.NewSyncer(remote.NewFake())
 	cfg := &config.Config{AccessKeyID: "dummy-access", SecretAccessKey: "dummy-secret", BucketName: "dummy-bucket", AccountID: "dummy-account"}
-	b := newBackend(syncer, roots, entries, home, cfg, filepath.Join(home, ".env"))
+	policy, err := customcfg.ResolveShare(file)
+	if err != nil {
+		t.Fatalf("ResolveShare: %v", err)
+	}
+	b := newBackend(syncer, roots, entries, home, cfg, filepath.Join(home, ".env"), policy)
 	return b, syncer, home, roots
 }
 
@@ -660,4 +664,42 @@ func TestBackendSaveSetupMissingKeyErrorOrder(t *testing.T) {
 			t.Errorf("env file created after rejected SaveSetup (stat err = %v)", statErr)
 		}
 	})
+}
+
+func TestBackendShareAndDeleteShare(t *testing.T) {
+	b, _, home, _ := setupBackend(t)
+	path := filepath.Join(home, "toshare.txt")
+	writeTestFile(t, path, "hello share")
+
+	var events []tuishell.ShareProgressDTO
+	res, err := b.Share(context.Background(), path, time.Hour, func(d tuishell.ShareProgressDTO) {
+		events = append(events, d)
+	})
+	if err != nil {
+		t.Fatalf("Share: %v", err)
+	}
+	if !strings.HasPrefix(res.Key, "Share/") || !strings.HasSuffix(res.Key, "/toshare.txt") {
+		t.Errorf("Key = %q, want Share/<id>/toshare.txt", res.Key)
+	}
+	if res.URL == "" || res.Files != 1 || res.Bytes != int64(len("hello share")) {
+		t.Errorf("result = %+v, want fake presigned URL for exactly this file", res)
+	}
+	if len(events) != 1 || events[0].Done != 1 || events[0].Total != 1 {
+		t.Errorf("progress events = %+v, want one 1/1 event", events)
+	}
+	if err := b.DeleteShare(context.Background(), res.Key); err != nil {
+		t.Errorf("DeleteShare(result key): %v", err)
+	}
+	if err := b.DeleteShare(context.Background(), "Skills/a.txt"); err == nil {
+		t.Error("DeleteShare(non-share key) = nil, want refusal")
+	}
+
+	// Missing config guards both operations before any remote work.
+	b.cfg = nil
+	if _, err := b.Share(context.Background(), path, time.Hour, nil); err == nil || err.Error() != "R2 not configured" {
+		t.Errorf("Share without config = %v, want R2 not configured", err)
+	}
+	if err := b.DeleteShare(context.Background(), res.Key); err == nil || err.Error() != "R2 not configured" {
+		t.Errorf("DeleteShare without config = %v, want R2 not configured", err)
+	}
 }
