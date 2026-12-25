@@ -784,3 +784,75 @@ func TestHomeNarrowWidthFallbackNoOverflow(t *testing.T) {
 		}
 	}
 }
+
+func TestHomeShowsDragDropHint(t *testing.T) {
+	m := newHomeModel(t)
+	if m.mode != modeHome {
+		t.Fatalf("mode=%v, want home", m.mode)
+	}
+	plain := stripANSIForTest(viewOf(m))
+	if !strings.Contains(plain, "Drag Drop Here To Share File") {
+		t.Fatalf("home view missing drag-drop hint:\n%s", plain)
+	}
+	hintIdx := strings.Index(plain, "Drag Drop Here To Share File")
+	footerIdx := strings.Index(plain, "j/k move")
+	if footerIdx < 0 || hintIdx > footerIdx {
+		t.Fatalf("drag-drop hint should appear before the footer:\n%s", plain)
+	}
+}
+
+func TestHomeSetupNeededShowsDragDropHint(t *testing.T) {
+	f := newFakeBackend()
+	f.home.Connected = false
+	f.home.SetupNeeded = true
+	f.home.Missing = []string{"R2_ACCESS_KEY_ID"}
+	f.setupData = validSetupDataForTest()
+	m := newFakeHomeModel(t, f)
+	plain := stripANSIForTest(viewOf(m))
+	if !strings.Contains(plain, "R2 not configured") {
+		t.Fatalf("setup-needed home missing banner:\n%s", plain)
+	}
+	if !strings.Contains(plain, "Drag Drop Here To Share File") {
+		t.Fatalf("setup-needed home missing drag-drop hint:\n%s", plain)
+	}
+}
+
+func TestHomeDisconnectedShowsDragDropHint(t *testing.T) {
+	f := newFakeBackend()
+	f.home.Connected = false
+	f.home.SetupNeeded = false
+	f.setupData = validSetupDataForTest()
+	m := newFakeHomeModel(t, f)
+	plain := stripANSIForTest(viewOf(m))
+	if !strings.Contains(plain, "* R2 disconnected") {
+		t.Fatalf("disconnected home missing status:\n%s", plain)
+	}
+	if !strings.Contains(plain, "Drag Drop Here To Share File") {
+		t.Fatalf("disconnected home missing drag-drop hint:\n%s", plain)
+	}
+}
+
+func TestHomeDragDropHintNarrowWidthNoOverflow(t *testing.T) {
+	for _, width := range []int{10, 24} {
+		m := newHomeModel(t)
+		updated, _ := m.Update(tea.WindowSizeMsg{Width: width, Height: 24})
+		m = updated.(Model)
+		if m.mode != modeHome {
+			t.Fatalf("width %d: mode=%v, want home", width, m.mode)
+		}
+		// effectiveWidth clamps terminal widths below 24 to 24; every
+		// rendered line is bounded by that effective width.
+		limit := m.effectiveWidth()
+		view := viewOf(m)
+		plainView := stripANSIForTest(view)
+		if !strings.Contains(plainView, "Drag Drop Here") {
+			t.Fatalf("width %d: home view missing truncated drag-drop hint:\n%s", width, plainView)
+		}
+		for _, line := range strings.Split(view, "\n") {
+			plain := stripANSIForTest(line)
+			if n := len([]rune(plain)); n > limit {
+				t.Fatalf("width %d: line rune width %d > %d: %q\nfull view:\n%s", width, n, limit, plain, view)
+			}
+		}
+	}
+}

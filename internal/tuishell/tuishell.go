@@ -27,6 +27,7 @@ var (
 	styleGray       = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 	styleRed        = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
 	styleMenuCursor = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6"))
+	styleDropHint   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6"))
 )
 
 func (s status) style() lipgloss.Style {
@@ -2452,6 +2453,8 @@ func (m Model) homeRender() string {
 	if m.statusMsg != "" {
 		lines = append(lines, truncateRunes(m.statusMsg, w))
 	}
+	lines = append(lines, "")
+	lines = append(lines, styleDropHint.Render(truncateRunes("  Drag Drop Here To Share File", w)))
 	lines = append(lines, m.separatorLine())
 	footer := "j/k move  enter open  q quit"
 	if m.homeSetupNeeded {
