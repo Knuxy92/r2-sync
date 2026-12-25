@@ -6,6 +6,7 @@ require (
 	charm.land/bubbletea/v2 v2.4.1
 	charm.land/lipgloss/v2 v2.1.1
 	github.com/minio/minio-go/v7 v7.4.1
+	golang.org/x/term v0.46.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 

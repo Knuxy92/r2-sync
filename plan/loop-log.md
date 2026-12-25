@@ -322,6 +322,24 @@ Next: Round 15 dispatch — syncengine parallel + Fake mutex + backend/tuishell 
   ชดเชยด้วย stress x3 + callback serialization; minio ขนานบน R2 จริงจะพิสูจน์ตอนผู้ใช้ Push จริงรอบถัดไป
   (fail mode ปลอดภัย: ไฟล์ที่พังไม่ลง manifest ว่าซิงค์ Push ซ้ำจะส่งใหม่)
 Next: ผู้ใช้ลอง Push ชุดใหญ่ด้วยตัวขนานเทียบความเร็ว; งานค้างเดิม: ตรวจไฟล์ opencode หา secret ก่อน Push Config จริงครั้งแรก
+### Round 16 — guided first-run setup แทน exit ทันทีเมื่อขาดค่า R2 (ผู้ใช้ขอ)
+- ปัจจุบัน: Load พังเพราะขาด key = stderr บรรทัดเดียว + exit 1 (ไม่ใช่ panic แต่ดูเหมือนพัง ผู้ใช้สั่งแก้)
+- ดีไซน์ล็อก: ขาด key หลังรวม env+.env แล้ว -> บอกชื่อ key ที่ขาด -> ถ้า stdin เป็นเทอร์มินัลให้ใส่ทีละตัว
+  (เฉพาะค่าที่ขาด) แล้วเขียน .env (chmod 0600, คีย์มาตรฐาน R2_BUCKET_NAME) ลง cwd -> โหลดใหม่ไปต่อ;
+  ถ้าไม่ใช่เทอร์มินัล -> พิมพ์ตัวอย่างไฟล์ .env (ชื่อ key ค่าว่าง) + exit 1 เหมือนเดิมแต่บอกวิธีแก้ชัด;
+  ห้ามโปรแกรม echo ค่า secret ที่ผู้ใช้พิมพ์ลง output ของโปรแกรม; Load เดิมที่ r2smoke พึ่งอยู่ห้ามเปลี่ยนพฤติกรรม
+Next: Round 16 dispatch — config helpers (Missing/WriteEnv) + cmd/storage-cf/setup.go prompt flow + เทสต์ด้วย reader ปลอม
+### Round 16 ผล guided setup (main-verified PASS)
+- config เพิ่ม Missing()/WriteEnvFile (0600, เฉพาะ 4 key มาตรฐาน) และ LoadPartial (แชร์ loadMerged กับ Load;
+  พฤติกรรม Load เดิมเป๊ะ — ขาด key คืน nil + error "missing required config keys: ..." ซึ่ง main แยกด้วย prefix นี้)
+- cmd/storage-cf/setup.go: ไม่ใช่เทอร์มินัล = พิมพ์คำแนะนำไทย + ตัวอย่าง KEY= ว่าง + exit 1 ไม่เขียนไฟล์;
+  เป็นเทอร์มินัล = ถามเฉพาะ key ที่ขาดทีละตัว (secret อ่านแบบปิด echo ด้วย golang.org/x/term ที่มีใน build list เดิม
+  promote เป็น direct, prompt อื่นอ่านทีละบรรทัดทน EOF) + เขียน .env ที่ cwd แล้วโหลดใหม่ไปต่อ;
+  โปรแกรมไม่เคยพิมพ์ค่าที่ผู้ใช้ใส่กลับ (ตรวจโค้ด+เทสต์ assert output ไม่มี secret)
+- main flow: Load ผ่าน+ครบ = เดิมทุกอย่าง; ขาด key = guided setup; error อื่นคงเดิม; r2smoke ไม่แตะ (fail-fast เหมือนเดิม)
+- gofmt/vet/test ทุก package ผ่าน (main รันซ้ำ + อ่าน setup.go/main.go จริง); .env จริงใน workspace ไม่ถูกแตะ (mtime เดิม)
+- UNVERIFIED: prompt บน tty จริงทั้ง Windows/Linux (ReadPassword พิสูจน์ระดับ unit/compile; e2e non-terminal ใน temp เปล่าผ่านแล้ว)
+Next: ผู้ใช้ลองเปิดครั้งแรกแบบไม่มี .env เพื่อดู guided setup; งานค้างเดิม Push Config จริงต้องตรวจ secret ในไฟล์ opencode เองก่อน
 
 
 

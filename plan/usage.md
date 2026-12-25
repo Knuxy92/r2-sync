@@ -7,6 +7,7 @@ TUI ซิงก์โฟลเดอร์ตั้งค่าขึ้น/ล
 - Linux: `GOOS=linux GOARCH=amd64 go build -o storage-cf ./cmd/storage-cf`
 - ระหว่างพัฒนา: `go run ./cmd/storage-cf` จากโฟลเดอร์ Storage-cf (อ่าน .env ใน cwd, ถ้าไม่มีดูข้าง exe)
 - .env ต้องมี: R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUGET_NAME (หรือ R2_BUCKET_NAME), ACCOUNT_ID — ห้าม commit/push ไฟล์นี้ (อยู่ใน .gitignore แล้ว)
+- เปิดครั้งแรกโดยไม่มี .env และไม่มีค่าใน env: โปรแกรมจะบอกว่าขาด key ไหน แล้วถามใส่ทีละตัวในเทอร์มินัล จากนั้นเขียนไฟล์ `.env` ให้เอง (ค่าที่ขาดเท่านั้น secret พิมพ์แล้วไม่โชว์) — ถ้า stdin ไม่ใช่เทอร์มินัลจะบอกวิธีสร้างไฟล์แทน
 
 ## Roots (prefix ใน bucket)
 - `Skills/` <- `~/.agents/skills` (ทั้งโฟลเดอร์)

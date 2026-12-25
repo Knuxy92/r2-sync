@@ -19,6 +19,13 @@ const (
 	KeyAccountID       = "ACCOUNT_ID"
 )
 
+var standardKeys = []string{
+	KeyAccessKeyID,
+	KeySecretAccessKey,
+	KeyBucketName,
+	KeyAccountID,
+}
+
 // Config holds validated settings needed to talk to Cloudflare R2.
 // The secret fields must never be printed; see String.
 type Config struct {
@@ -43,6 +50,27 @@ func (c *Config) Endpoint() string {
 		return ""
 	}
 	return "https://" + c.AccountID + ".r2.cloudflarestorage.com"
+}
+
+// Missing returns the canonical names of required keys whose values are
+// empty, in canonical order. A nil Config reports every key as missing.
+func (c *Config) Missing() []string {
+	if c == nil {
+		return append([]string(nil), standardKeys...)
+	}
+	values := map[string]string{
+		KeyAccessKeyID:     c.AccessKeyID,
+		KeySecretAccessKey: c.SecretAccessKey,
+		KeyBucketName:      c.BucketName,
+		KeyAccountID:       c.AccountID,
+	}
+	var missing []string
+	for _, key := range standardKeys {
+		if values[key] == "" {
+			missing = append(missing, key)
+		}
+	}
+	return missing
 }
 
 // Root is one default sync root: a local folder mapped to a remote prefix.
@@ -113,6 +141,31 @@ func Load(path string) (*Config, error) {
 // order is env canonical, env alias, file canonical, file alias.
 // On validation failure the error names only the missing keys, never values.
 func LoadWithLookup(path string, lookup func(string) (string, bool)) (*Config, error) {
+	cfg, err := loadMerged(path, lookup)
+	if err != nil {
+		return nil, err
+	}
+	if missing := cfg.Missing(); len(missing) > 0 {
+		return nil, fmt.Errorf("missing required config keys: %s", strings.Join(missing, ", "))
+	}
+	return cfg, nil
+}
+
+// LoadPartialWithLookup is like LoadWithLookup but returns the merged
+// config with whatever values are present instead of failing on missing
+// keys; empty fields name the missing keys via (*Config).Missing. It
+// still fails when the env file cannot be read or parsed. LoadWithLookup
+// keeps its original behavior (nil config plus a missing-keys error).
+func LoadPartialWithLookup(path string, lookup func(string) (string, bool)) (*Config, error) {
+	return loadMerged(path, lookup)
+}
+
+// LoadPartial is LoadPartialWithLookup with the real environment lookup.
+func LoadPartial(path string) (*Config, error) {
+	return LoadPartialWithLookup(path, os.LookupEnv)
+}
+
+func loadMerged(path string, lookup func(string) (string, bool)) (*Config, error) {
 	if lookup == nil {
 		lookup = func(string) (string, bool) { return "", false }
 	}
@@ -150,23 +203,37 @@ func LoadWithLookup(path string, lookup func(string) (string, bool)) (*Config, e
 		AccountID:       value(KeyAccountID),
 	}
 
-	var missing []string
-	if cfg.AccessKeyID == "" {
-		missing = append(missing, KeyAccessKeyID)
-	}
-	if cfg.SecretAccessKey == "" {
-		missing = append(missing, KeySecretAccessKey)
-	}
-	if cfg.BucketName == "" {
-		missing = append(missing, KeyBucketName)
-	}
-	if cfg.AccountID == "" {
-		missing = append(missing, KeyAccountID)
-	}
-	if len(missing) > 0 {
-		return nil, fmt.Errorf("missing required config keys: %s", strings.Join(missing, ", "))
-	}
 	return cfg, nil
+}
+
+// WriteEnvFile writes the standard keys present in values (non-empty
+// only) as KEY=value lines in canonical order to path, creating the file
+// with 0600 permissions. A value containing a newline is rejected by key
+// name; errors never include values.
+func WriteEnvFile(path string, values map[string]string) error {
+	for key, val := range values {
+		if strings.ContainsAny(val, "\r\n") {
+			return fmt.Errorf("value for %s contains a newline", key)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		return fmt.Errorf("open env file for writing: %w", err)
+	}
+	for _, key := range standardKeys {
+		val, ok := values[key]
+		if !ok || val == "" {
+			continue
+		}
+		if _, err := fmt.Fprintf(f, "%s=%s\n", key, val); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("write env file: %w", err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close env file: %w", err)
+	}
+	return nil
 }
 
 // readDotEnv parses a simple KEY=VALUE .env file. Blank lines and comments
