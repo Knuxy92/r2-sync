@@ -379,6 +379,28 @@ Next: Round 17b retry — เติมฟอร์ม setup/Home banner ให�
 - Main รันซ้ำ: gofmt/vet/test ทุก package + build ./... + linux build ผ่าน; เทสต์ setup 12/12 ผ่าน
 - UNVERIFIED: tty จริง (ปุ่ม tab/shift+tab/delete/space และหน้าจอเป็น synthetic tests), บันทึก .env จริงแล้ว probe R2 จริง, runtime Linux (build อย่างเดียว)
 Next: ผู้ใช้ลองเปิดครั้งแรกแบบไม่มี .env ใน terminal เพื่อดูฟอร์มจริง; งานค้างเดิม Push Config จริงครั้งแรกต้องให้ผู้ใช้ตรวจ AGENTS.md/opencode.jsonc หา secret เองก่อน + approve แยก
+### Round 18 — รองรับ Ctrl+V (paste) ใน TUI (ผู้ใช้ขอ, แผนล็อกโดย main)
+คำขอผู้ใช้: "ทำให้มัน Support Ctrl V หน่อยสิ" — บริบทคือฟอร์ม setup ที่ต้องกรอก key ยาว ๆ
+ดีไซน์ที่ล็อก:
+- เช็ค API paste ของ Bubble Tea v2.4.1 ที่ใช้อยู่จริงก่อน (Context7 + go doc ใน module cache):
+  ว่ามี PasteMsg / flag paste บน KeyPressMsg หรือไม่ และต้องเปิด bracketed paste ตอนสร้าง Program หรือไม่
+- รับ paste เข้าช่อง setup ที่โฟกัส (และช่อง search ถ้าใช้ handler เดียวกันได้โดยไม่รื้อหน้าจอ)
+  โดย sanitize เป็น single-line: ตัด CR/LF และ control rune ทิ้ง, ตัด escape sequence ถ้ามี,
+  secret ที่ paste มายังเป็น bullets เท่าเดิม, paste ระหว่าง busy ให้ละเว้น
+- Ctrl+V ใน Windows Terminal/iTerm ส่งมาเป็น bracketed paste จาก terminal emulator เอง
+  (แอปอ่าน clipboard ตรง ๆ ไม่ได้และไม่ต้องทำ) — เปิด bracketed paste ใน tea.NewProgram ทั้ง main และ preview ถ้า API ต้องการ
+- paste ในโหมดอื่น (Home/List ธรรมดา) ต้องไม่ panic และไม่เปลี่ยนพฤติกรรมเดิม
+Next: Round 18 dispatch — tuishell รับ paste + sanitize + เทสต์ synthetic paste msg (รวม newline/control ในข้อความที่ paste)
+### Round 18 ผล Ctrl+V paste (main-verified PASS)
+- Bubble Tea v2.4.1 มี tea.PasteMsg{Content} จริง (ยืนยัน go doc เอง) ไม่มี ProgramOption สำหรับ paste —
+  เปิดด้วย View.DisableBracketedPasteMode=false (default เปิดอยู่แล้ว) แอปแค่ทิ้ง msg เดิม รอบนี้รับ msg + ล็อก flag ด้วยเทสต์
+- Update รับ PasteMsg -> updatePaste: setup ใส่ช่องโฟกัส (busy ละเว้น), List/search ต่อท้าย query, โหมดอื่นละเว้น;
+  PasteStart/End ละเว้น; sanitizePaste ตัด CR/LF + control rune + CSI/OSC/ESC sequence, space ธรรมดาคงไว้ให้ validate จัดการ
+- paste_test.go ใหม่ 9 เคสผ่าน (newline ไม่ submit, secret ไม่โผล่ bullets, busy ไม่เปลี่ยนค่า); usage.md เพิ่มโน้ต Ctrl+V
+- Main รันซ้ำ gofmt/vet/test/build ผ่านทุก package + อ่าน sanitizePaste/updatePaste จริง
+- UNVERIFIED: paste บน terminal จริง (Windows Terminal/iTerm2), ลำดับ PasteStart/End จาก ultraviolet, runtime Linux;
+  เทอร์มินัลไม่รองรับ bracketed paste ข้อความจะมาทีละตัวเหมือนพิมพ์เอง (newline = enter) พฤติกรรมเดิมไม่ได้แก้
+Next: ผู้ใช้ลอง paste key ในฟอร์ม setup บน terminal จริงครั้งแรก; งานค้างเดิม Push Config จริงต้องตรวจ secret เองก่อน + approve แยก
 
 
 
