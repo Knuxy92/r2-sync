@@ -340,6 +340,45 @@ Next: Round 16 dispatch — config helpers (Missing/WriteEnv) + cmd/storage-cf/s
 - gofmt/vet/test ทุก package ผ่าน (main รันซ้ำ + อ่าน setup.go/main.go จริง); .env จริงใน workspace ไม่ถูกแตะ (mtime เดิม)
 - UNVERIFIED: prompt บน tty จริงทั้ง Windows/Linux (ReadPassword พิสูจน์ระดับ unit/compile; e2e non-terminal ใน temp เปล่าผ่านแล้ว)
 Next: ผู้ใช้ลองเปิดครั้งแรกแบบไม่มี .env เพื่อดู guided setup; งานค้างเดิม Push Config จริงต้องตรวจ secret ในไฟล์ opencode เองก่อน
+### Round 17 — ผู้ใช้สั่งย้าย setup เข้า Welcome (2026-12-25, แผนล็อกโดย main)
+คำขอผู้ใช้: ข้อความ setup เป็นอังกฤษดีกว่า, เอาไปไว้หน้า Welcome ของ TUI จัด layout ให้ดี
+(หรือถ้าไม่มี .env ให้ทำแบบนี้ตั้งแต่เปิด), ทำเคสขอบด้วย: key ผิด/ใส่อะไรผิด/ใส่ไม่ครบจะเกิดอะไรขึ้นทุกกรณี
+ดีไซน์ที่ล็อก:
+- เปิดโปรแกรมด้วย tty: ถ้า config ขาด key ให้เข้า TUI ที่ Home โชว์แบนเนอร์ setup-needed
+  (ภาษาอังกฤษ, root เข้าไม่ได้) กด s เปิดฟอร์มบนหน้า Welcome; ถ้า config ครบแต่ probe พัง
+  (key ผิด) แบนเนอร์ disconnected + กด s แก้ค่าได้เช่นกัน; non-tty คง fallback พิมพ์อังกฤษบอกวิธีแล้ว exit 1
+- ฟอร์ม: 4 key มาตรฐานตามลำดับ, secret ปิดตา (bullets), validate ทันทีที่ส่ง/ย้ายช่อง
+  (ว่าง/มีช่องว่าง/ACCOUNT_ID ต้อง 32 hex/bucket 3-63 ห้าม space+slash) ข้อความ error อังกฤษบอกชื่อ key,
+  esc ยกเลิกกลับ Home ไม่มีไฟล์ถูกเขียน, ส่งสำเร็จเขียน .env (0600) รวมค่าเดิมที่ไม่แก้ แล้ว probe ใหม่ทันที
+- แยกงาน: 17a = config.ValidateValue + Backend seam (Setup/SaveSetup/HomeData.SetupNeeded)
+  + backend จริง (merge/เขียนไฟล์/reload remote) + guard ไม่ให้ Plan/Push ทำงานตอน config ไม่ครบ;
+  17b = หน้าจอฟอร์มใน tuishell + Home gating/banner + main flow (tty->TUI setup, ลบ terminal prompt ทิ้ง)
+  + usage.md ตารางเคสขอบ
+Next: Round 17a หลังบ้าน setup (subagent)
+### Round 17a ผลหลังบ้าน setup (main-verified PASS)
+- config.ValidateValue ตรงสเปกทุกกฎ (ว่าง/ช่องว่างใน key+secret, ACCOUNT_ID 32 hex, bucket 3-63 ห้าม space/slash รวม legacy BUGET), WriteEnvFile เดิมไม่เปลี่ยน
+- Backend seam: SetupField/SetupData + HomeData.SetupNeeded/Missing + Setup/SaveSetup; backend จริง merge (ว่าง=คงค่าเดิม โดยเฉพาะ secret) -> validate ลำดับ canonical คืน "<KEY>: <msg>" -> WriteEnvFile 0600 -> Load+NewR2 สลับ syncer.Remote; config ไม่ครบ Home ไม่ probe + Plan/Push/Pull guard "R2 not configured"; ไม่มี print ค่า secret
+- gofmt/vet/test ผ่านทุก package (main รันซ้ำ); สมมติฐานเดียว: Label อ่านง่าย Access Key ID ฯลฯ (Key ยัง canonical)
+Next: Round 17b — หน้าจอฟอร์ม setup ใน tuishell (Welcome banner, เมนูเทาระหว่าง setup-needed, mask secret, error focus กลับช่องผิด) + main flow tty->TUI/ลบ terminal prompt + usage.md ตารางเคสขอบ
+### Round 17b รอบแรกสะดุด quota — retry หลังผู้ใช้ reset
+- Subagent รอบแรกหยุดกลางคันเพราะ free usage limit ระหว่างทำ 17b เหลือ scaffold บางส่วนใน tuishell.go
+  (modeSetup/msgs/openSetupCmd/Home gating พื้นฐาน) แต่ยังขาด updateSetupKey + setup render ทำให้ build ไม่ผ่าน
+- ผู้ใช้พิมพ์ "continue limit reset" = quota กลับมาแล้ว main สั่ง retry แบบ fresh subagent ให้ทำต่อจาก scaffold เดิม
+  (ห้ามรื้อของ 17a ที่ main ตรวจผ่านแล้ว) แล้ว main re-verify + commit checkpoint เหมือนเดิม
+Next: Round 17b retry — เติมฟอร์ม setup/Home banner ให้จบ + main flow tty->TUI setup (ลบ terminal prompt) + usage.md เคสขอบ
+### Round 17b ผล setup form (main-verified PASS) — ปิด Round 17
+- tuishell modeSetup: ฟอร์ม 4 key (secret เป็น bullets), tab/shift+tab/up/down ย้ายช่อง validate ก่อนย้าย,
+  enter ตรวจครบทุกช่องแล้ว SaveSetup ผ่าน Cmd+ctx, esc ยกเลิกไม่บันทึก (busy esc = cancel -> "Save cancelled"),
+  error รูป "<KEY>: <msg>" focus กลับช่องผิด; validate ใน shell เป็นสำเนากฎของ config.ValidateValue ตาม seam เดิม
+- Home: setupNeeded แบนเนอร์เหลือง "R2 not configured — missing: ..." ทุก root "(unavailable)" เทา กด s/enter เปิดฟอร์ม;
+  disconnected มีบรรทัดกด s แก้ค่า + footer ตามสถานะ; homeNotice "Settings saved to .env" โชว์จริงหลังบันทึกสำเร็จแล้ว reprobe
+- main flow: ขาด key บน tty เข้า TUI เลย (NewSyncer(nil) + Home โชว์ setup-needed เอง), non-tty พิมพ์ hint อังกฤษแล้ว exit 1
+  ไม่เขียนไฟล์, .env parse พังยัง stderr+exit 1 ก่อน TUI; terminal prompt Round 16 ถูกลบหมด (grep ยืนยัน 0 จุด),
+  x/term เหลือใช้แค่เช็ค stdin เป็น terminal
+- usage.md: ตัด guided prompt เดิม ใส่ขั้นตอน TUI setup + ตารางเคสขอบ 13 กรณีตามพฤติกรรมจริง
+- Main รันซ้ำ: gofmt/vet/test ทุก package + build ./... + linux build ผ่าน; เทสต์ setup 12/12 ผ่าน
+- UNVERIFIED: tty จริง (ปุ่ม tab/shift+tab/delete/space และหน้าจอเป็น synthetic tests), บันทึก .env จริงแล้ว probe R2 จริง, runtime Linux (build อย่างเดียว)
+Next: ผู้ใช้ลองเปิดครั้งแรกแบบไม่มี .env ใน terminal เพื่อดูฟอร์มจริง; งานค้างเดิม Push Config จริงครั้งแรกต้องให้ผู้ใช้ตรวจ AGENTS.md/opencode.jsonc หา secret เองก่อน + approve แยก
 
 
 
