@@ -13,7 +13,9 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"storage-cf/internal/config"
 	"storage-cf/internal/localtree"
@@ -639,6 +641,37 @@ func assertNoPullTemps(t *testing.T, dir string) {
 	}
 }
 
+// eventsByPath indexes parallel-mode progress events by RelPath: event
+// completion order across files is not guaranteed, only the cumulative
+// Done/Failed counts are.
+func eventsByPath(events []ProgressEvent) map[string]ProgressEvent {
+	byPath := make(map[string]ProgressEvent, len(events))
+	for _, ev := range events {
+		byPath[ev.RelPath] = ev
+	}
+	return byPath
+}
+
+func assertEventDoneSet(t *testing.T, events []ProgressEvent, total int) {
+	t.Helper()
+	seen := make(map[int]bool, len(events))
+	for _, ev := range events {
+		if ev.Total != total {
+			t.Errorf("event %s Total = %d, want %d", ev.RelPath, ev.Total, total)
+		}
+		if ev.Done < 1 || ev.Done > total {
+			t.Errorf("event %s Done = %d, want within 1..%d", ev.RelPath, ev.Done, total)
+		}
+		if seen[ev.Done] {
+			t.Errorf("duplicate Done=%d in events %+v", ev.Done, events)
+		}
+		seen[ev.Done] = true
+		if ev.Failed < 0 || ev.Failed > ev.Done {
+			t.Errorf("event %s Failed=%d inconsistent with Done=%d", ev.RelPath, ev.Failed, ev.Done)
+		}
+	}
+}
+
 func TestPushWithProgressSuccessAll(t *testing.T) {
 	ctx := context.Background()
 	fake := remote.NewFake()
@@ -663,19 +696,19 @@ func TestPushWithProgressSuccessAll(t *testing.T) {
 	if len(events) != 3 {
 		t.Fatalf("events = %d, want 3 (one per actionable file): %+v", len(events), events)
 	}
-	wantPaths := []string{"a.txt", "b.txt", "sub/c.txt"}
-	for i, ev := range events {
+	assertEventDoneSet(t, events, 3)
+	byRel := eventsByPath(events)
+	for _, rel := range []string{"a.txt", "b.txt", "sub/c.txt"} {
+		ev, ok := byRel[rel]
+		if !ok {
+			t.Errorf("no event for %q in %+v", rel, events)
+			continue
+		}
 		if ev.Action != ProgressPush || string(ev.Action) != "push" {
-			t.Errorf("event %d Action = %q, want push", i, ev.Action)
-		}
-		if ev.RelPath != wantPaths[i] {
-			t.Errorf("event %d RelPath = %q, want %q (plan order)", i, ev.RelPath, wantPaths[i])
-		}
-		if ev.Done != i+1 || ev.Total != 3 {
-			t.Errorf("event %d Done/Total = %d/%d, want %d/3", i, ev.Done, ev.Total, i+1)
+			t.Errorf("event %s Action = %q, want push", rel, ev.Action)
 		}
 		if ev.Failed != 0 || ev.Err != nil {
-			t.Errorf("event %d Failed/Err = %d/%v, want 0/nil", i, ev.Failed, ev.Err)
+			t.Errorf("event %s Failed/Err = %d/%v, want 0/nil", rel, ev.Failed, ev.Err)
 		}
 	}
 
@@ -764,22 +797,21 @@ func TestPushWithProgressContinueOnErrorManifestHonest(t *testing.T) {
 	if len(events) != 3 {
 		t.Fatalf("events = %+v, want exactly the 3 actionable files", events)
 	}
-	wantEvents := []struct {
-		rel    string
-		failed int
-		hasErr bool
-	}{
-		{"bad.txt", 1, true},
-		{"diff.txt", 2, true},
-		{"good.txt", 2, false},
-	}
-	for i, want := range wantEvents {
-		ev := events[i]
-		if ev.RelPath != want.rel || ev.Done != i+1 || ev.Total != 3 || ev.Failed != want.failed {
-			t.Errorf("event %d = %+v, want RelPath=%s Done=%d Total=3 Failed=%d", i, ev, want.rel, i+1, want.failed)
+	assertEventDoneSet(t, events, 3)
+	byRel := eventsByPath(events)
+	for rel, wantErr := range map[string]bool{"bad.txt": true, "diff.txt": true, "good.txt": false} {
+		ev, ok := byRel[rel]
+		if !ok {
+			t.Errorf("no event for %q in %+v", rel, events)
+			continue
 		}
-		if (ev.Err != nil) != want.hasErr {
-			t.Errorf("event %d Err = %v, want hasErr=%v", i, ev.Err, want.hasErr)
+		if (ev.Err != nil) != wantErr {
+			t.Errorf("event %s Err = %v, want hasErr=%v", rel, ev.Err, wantErr)
+		}
+	}
+	for _, ev := range events {
+		if ev.Done == 3 && ev.Failed != 2 {
+			t.Errorf("final event = %+v, want Failed=2 cumulative", ev)
 		}
 	}
 
@@ -851,11 +883,11 @@ func TestPushWithProgressCancelKeepsOldManifest(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
-	if res.Uploaded != 1 {
-		t.Errorf("Uploaded = %d, want 1 (only a.txt finished before cancel)", res.Uploaded)
+	if res.Uploaded < 1 || res.Uploaded > 3 {
+		t.Errorf("Uploaded = %d, want 1..3 (files that finished before cancel)", res.Uploaded)
 	}
-	if res.Failed != 0 || len(events) != 1 || events[0].RelPath != "a.txt" {
-		t.Errorf("Result/events after cancel = %+v / %+v, want Failed=0 and only a.txt event", res, events)
+	if res.Failed != 0 || len(events) != res.Uploaded {
+		t.Errorf("Result/events after cancel = %+v / %+v, want Failed=0 and one event per finished file", res, events)
 	}
 	if after := getBytes(t, fake, "Skills/manifest.json"); !bytes.Equal(after, manifestBefore) {
 		t.Errorf("manifest overwritten despite cancel:\nbefore %s\nafter  %s", manifestBefore, after)
@@ -899,16 +931,25 @@ func TestPullWithProgressContinueOnError(t *testing.T) {
 	if len(events) != 3 {
 		t.Fatalf("events = %+v, want 3 actionable events", events)
 	}
-	for i, ev := range events {
-		if ev.Action != ProgressPull || ev.Total != 3 || ev.Done != i+1 {
-			t.Errorf("event %d = %+v, want pull Total=3 Done=%d", i, ev, i+1)
+	assertEventDoneSet(t, events, 3)
+	byRel := eventsByPath(events)
+	for rel, wantErr := range map[string]bool{"a.txt": false, "b.txt": true, "c.txt": false} {
+		ev, ok := byRel[rel]
+		if !ok {
+			t.Errorf("no event for %q in %+v", rel, events)
+			continue
+		}
+		if ev.Action != ProgressPull {
+			t.Errorf("event %s Action = %q, want pull", rel, ev.Action)
+		}
+		if (ev.Err != nil) != wantErr {
+			t.Errorf("event %s Err = %v, want hasErr=%v", rel, ev.Err, wantErr)
 		}
 	}
-	if events[0].Err != nil || events[1].Err == nil || events[2].Err != nil {
-		t.Errorf("event errors = %v / %v / %v, want nil / non-nil / nil", events[0].Err, events[1].Err, events[2].Err)
-	}
-	if events[1].RelPath != "b.txt" || events[1].Failed != 1 || events[2].Failed != 1 {
-		t.Errorf("failed progression wrong: %+v", events)
+	for _, ev := range events {
+		if ev.Done == 3 && ev.Failed != 1 {
+			t.Errorf("final event = %+v, want Failed=1 cumulative", ev)
+		}
 	}
 
 	if got := readLocal(t, dst, "a.txt"); got != "alpha" {
@@ -963,8 +1004,13 @@ func TestPullWithProgressHashMismatchKeepsLocalAndNoTemp(t *testing.T) {
 	if res.Downloaded != 2 || res.Failed != 1 || !reflect.DeepEqual(res.FailedPaths, []string{"b.txt"}) {
 		t.Errorf("Result = %+v, want Downloaded=2 Failed=1 FailedPaths=[b.txt]", res)
 	}
-	if len(events) != 3 || events[1].Err == nil || !strings.Contains(events[1].Err.Error(), "hash mismatch") {
-		t.Fatalf("events = %+v, want b.txt hash-mismatch error event", events)
+	if len(events) != 3 {
+		t.Fatalf("events = %+v, want 3 events", events)
+	}
+	assertEventDoneSet(t, events, 3)
+	bev, ok := eventsByPath(events)["b.txt"]
+	if !ok || bev.Err == nil || !strings.Contains(bev.Err.Error(), "hash mismatch") {
+		t.Fatalf("b.txt event = %+v (found=%v), want hash-mismatch error event", bev, ok)
 	}
 	if got := readLocal(t, dst, "a.txt"); got != "aaa" {
 		t.Errorf("a.txt = %q, want aaa", got)
@@ -1254,11 +1300,18 @@ func TestPushWithProgressSubsetDiffersFailureKeepsRemoteHash(t *testing.T) {
 	if len(events) != 2 {
 		t.Fatalf("events = %+v, want exactly the 2 selected actionable files", events)
 	}
-	if ev := events[0]; ev.RelPath != "diff.txt" || ev.Done != 1 || ev.Total != 2 || ev.Failed != 1 || ev.Err == nil {
-		t.Errorf("event 0 = %+v, want diff.txt 1/2 Failed=1 with Err", ev)
+	assertEventDoneSet(t, events, 2)
+	byRel := eventsByPath(events)
+	if ev, ok := byRel["diff.txt"]; !ok || ev.Err == nil {
+		t.Errorf("diff.txt event = %+v (found=%v), want Err non-nil", ev, ok)
 	}
-	if ev := events[1]; ev.RelPath != "good.txt" || ev.Done != 2 || ev.Total != 2 || ev.Failed != 1 || ev.Err != nil {
-		t.Errorf("event 1 = %+v, want good.txt 2/2 Failed=1 without Err", ev)
+	if ev, ok := byRel["good.txt"]; !ok || ev.Err != nil {
+		t.Errorf("good.txt event = %+v (found=%v), want Err nil", ev, ok)
+	}
+	for _, ev := range events {
+		if ev.Done == 2 && ev.Failed != 1 {
+			t.Errorf("final event = %+v, want Failed=1 cumulative", ev)
+		}
 	}
 
 	m, err := ws.LoadManifest(ctx, "Skills/")
@@ -1327,13 +1380,356 @@ func TestPushWithProgressSubsetCancelKeepsOldManifest(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
-	if res.Uploaded != 1 {
-		t.Errorf("Uploaded = %d, want 1 (only a.txt finished before cancel)", res.Uploaded)
+	if res.Uploaded < 1 || res.Uploaded > 2 {
+		t.Errorf("Uploaded = %d, want 1..2 (files that finished before cancel)", res.Uploaded)
 	}
-	if res.Failed != 0 || len(events) != 1 || events[0].RelPath != "a.txt" || events[0].Done != 1 || events[0].Total != 2 {
-		t.Errorf("Result/events after cancel = %+v / %+v, want Failed=0, only a.txt event 1/2", res, events)
+	if res.Failed != 0 || len(events) != res.Uploaded {
+		t.Errorf("Result/events after cancel = %+v / %+v, want Failed=0 and one event per finished file", res, events)
+	}
+	for _, ev := range events {
+		if ev.Total != 2 {
+			t.Errorf("event = %+v, want Total=2", ev)
+		}
 	}
 	if after := getBytes(t, fake, "Skills/manifest.json"); !bytes.Equal(after, manifestBefore) {
 		t.Errorf("manifest overwritten despite cancel:\nbefore %s\nafter  %s", manifestBefore, after)
+	}
+}
+
+// hashFailRemote fails Put for specific keys; its own map is mutex-guarded
+// so parallel workers may call it concurrently.
+type hashFailRemote struct {
+	mu       sync.Mutex
+	fake     *remote.Fake
+	failKeys map[string]bool
+}
+
+var _ remote.Remote = (*hashFailRemote)(nil)
+
+func (r *hashFailRemote) List(ctx context.Context, prefix string) ([]remote.Object, error) {
+	return r.fake.List(ctx, prefix)
+}
+
+func (r *hashFailRemote) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	return r.fake.Get(ctx, key)
+}
+
+func (r *hashFailRemote) Put(ctx context.Context, key string, body io.Reader, size int64) error {
+	r.mu.Lock()
+	fail := r.failKeys[key]
+	r.mu.Unlock()
+	if fail {
+		return fmt.Errorf("test forced put failure for %q", key)
+	}
+	return r.fake.Put(ctx, key, body, size)
+}
+
+func manyFiles(n int, contentFmt string) map[string]string {
+	files := make(map[string]string, n)
+	for i := 0; i < n; i++ {
+		files[fmt.Sprintf("file-%02d.txt", i)] = fmt.Sprintf(contentFmt, i)
+	}
+	return files
+}
+
+type eventRecorder struct {
+	mu     sync.Mutex
+	events []ProgressEvent
+}
+
+func (r *eventRecorder) record(ev ProgressEvent) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, ev)
+}
+
+func (r *eventRecorder) all() []ProgressEvent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]ProgressEvent(nil), r.events...)
+}
+
+func TestPushWithProgressParallelManyFilesSynced(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, manyFiles(40, "content-%02d"), "Skills/")
+	entries := scan(t, root)
+	plan, err := s.Diff(ctx, root, entries)
+	if err != nil {
+		t.Fatalf("diff: %v", err)
+	}
+	rec := &eventRecorder{}
+	res, err := s.PushWithProgress(ctx, plan, rec.record)
+	if err != nil {
+		t.Fatalf("parallel push: %v", err)
+	}
+	if res.Uploaded != 40 || res.Failed != 0 || len(res.FailedPaths) != 0 || res.Written != 1 {
+		t.Errorf("Result = %+v, want Uploaded=40 Failed=0 Written=1", res)
+	}
+	events := rec.all()
+	if len(events) != 40 {
+		t.Fatalf("events = %d, want 40", len(events))
+	}
+	assertEventDoneSet(t, events, 40)
+	for _, ev := range events {
+		if ev.Err != nil || ev.Failed != 0 {
+			t.Errorf("event %+v, want success", ev)
+		}
+	}
+
+	m, err := s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	if len(m.Files) != 40 {
+		t.Fatalf("manifest files = %d, want 40", len(m.Files))
+	}
+	byPath := hashByPath(entries)
+	for _, f := range m.Files {
+		want := byPath[f.Path]
+		if f.SHA256 != want.SHA256 || f.Size != want.Size {
+			t.Errorf("manifest %s = %s/%d, want %s/%d", f.Path, f.SHA256, f.Size, want.SHA256, want.Size)
+		}
+	}
+	plan2, err := s.Diff(ctx, root, entries)
+	if err != nil {
+		t.Fatalf("diff after push: %v", err)
+	}
+	for _, e := range plan2.Entries {
+		if e.Status != StatusSynced || e.RemoteObjectMissing {
+			t.Errorf("%s status=%q missing=%v, want synced present", e.RelPath, e.Status, e.RemoteObjectMissing)
+		}
+	}
+}
+
+func TestPushWithProgressParallelPartialFailuresHonestManifest(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{"diff.txt": "diff-v1", "keep.txt": "keep"}, "Skills/")
+	v1 := hashByPath(scan(t, root))
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v1: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push v1: %v", err)
+	}
+
+	writeFiles(t, root.LocalPath, manyFiles(17, "new-%02d"))
+	writeFiles(t, root.LocalPath, map[string]string{"diff.txt": "diff-v2-longer"})
+	v2 := hashByPath(scan(t, root))
+
+	failKeys := map[string]bool{
+		"Skills/objects/" + v2["file-03.txt"].SHA256: true,
+		"Skills/objects/" + v2["file-04.txt"].SHA256: true,
+		"Skills/objects/" + v2["diff.txt"].SHA256:    true,
+	}
+	ws := NewSyncer(&hashFailRemote{fake: fake, failKeys: failKeys})
+	plan2, err := ws.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v2: %v", err)
+	}
+
+	rec := &eventRecorder{}
+	res, err := ws.PushWithProgress(ctx, plan2, rec.record)
+	if err != nil {
+		t.Fatalf("push err = %v, want nil (continue-on-error)", err)
+	}
+	wantFailed := []string{"diff.txt", "file-03.txt", "file-04.txt"}
+	if res.Uploaded != 15 || res.Written != 1 || res.Failed != 3 || !reflect.DeepEqual(res.FailedPaths, wantFailed) {
+		t.Errorf("Result = %+v, want Uploaded=15 Written=1 Failed=3 FailedPaths=%v", res, wantFailed)
+	}
+	events := rec.all()
+	if len(events) != 18 {
+		t.Fatalf("events = %d, want 18 actionable", len(events))
+	}
+	assertEventDoneSet(t, events, 18)
+	byRel := eventsByPath(events)
+	for _, rel := range wantFailed {
+		if ev, ok := byRel[rel]; !ok || ev.Err == nil {
+			t.Errorf("event %s = %+v (found=%v), want Err non-nil", rel, ev, ok)
+		}
+	}
+	for _, ev := range events {
+		if ev.Done == 18 && ev.Failed != 3 {
+			t.Errorf("final event = %+v, want Failed=3 cumulative", ev)
+		}
+	}
+
+	m, err := ws.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	if len(m.Files) != 17 {
+		t.Fatalf("manifest files = %d, want 17 (keep + old diff + 15 good): %+v", len(m.Files), m.Files)
+	}
+	for _, rel := range []string{"file-03.txt", "file-04.txt"} {
+		if _, ok := findManifestEntry(m, rel); ok {
+			t.Errorf("manifest contains failed local-only %s", rel)
+		}
+	}
+	if got, ok := findManifestEntry(m, "diff.txt"); !ok || got.SHA256 != v1["diff.txt"].SHA256 || got.Size != v1["diff.txt"].Size {
+		t.Errorf("manifest diff.txt = %+v (found=%v), want previous remote %s/%d", got, ok, v1["diff.txt"].SHA256, v1["diff.txt"].Size)
+	}
+	if got, ok := findManifestEntry(m, "file-05.txt"); !ok || got.SHA256 != v2["file-05.txt"].SHA256 {
+		t.Errorf("manifest file-05.txt = %+v (found=%v), want uploaded hash", got, ok)
+	}
+
+	plan3, err := ws.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff after partial push: %v", err)
+	}
+	for rel, want := range map[string]Status{
+		"diff.txt":    StatusDiffers,
+		"file-03.txt": StatusLocalOnly,
+		"file-04.txt": StatusLocalOnly,
+		"file-05.txt": StatusSynced,
+		"keep.txt":    StatusSynced,
+	} {
+		if got := planEntry(t, plan3, rel).Status; got != want {
+			t.Errorf("next diff %s = %q, want %q", rel, got, want)
+		}
+	}
+}
+
+func TestPullWithProgressParallelManyFiles(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	src := makeRoot(t, manyFiles(30, "pull-%02d"), "Skills/")
+	plan, err := s.Diff(ctx, src, scan(t, src))
+	if err != nil {
+		t.Fatalf("diff src: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push src: %v", err)
+	}
+
+	dst := config.Root{Name: "skills", LocalPath: t.TempDir(), RemotePrefix: "Skills/"}
+	plan2, err := s.Diff(ctx, dst, scan(t, dst))
+	if err != nil {
+		t.Fatalf("diff dst: %v", err)
+	}
+	rec := &eventRecorder{}
+	res, err := s.PullWithProgress(ctx, plan2, rec.record)
+	if err != nil {
+		t.Fatalf("parallel pull: %v", err)
+	}
+	if res.Downloaded != 30 || res.Written != 30 || res.Failed != 0 || len(res.FailedPaths) != 0 {
+		t.Errorf("Result = %+v, want Downloaded=30 Written=30 Failed=0", res)
+	}
+	events := rec.all()
+	if len(events) != 30 {
+		t.Fatalf("events = %d, want 30", len(events))
+	}
+	assertEventDoneSet(t, events, 30)
+	for i := 0; i < 30; i++ {
+		rel := fmt.Sprintf("file-%02d.txt", i)
+		if got := readLocal(t, dst, rel); got != fmt.Sprintf("pull-%02d", i) {
+			t.Errorf("%s = %q, want %q", rel, got, fmt.Sprintf("pull-%02d", i))
+		}
+	}
+	assertNoPullTemps(t, dst.LocalPath)
+	// Hashes on disk must match the source scan exactly.
+	dstByPath := hashByPath(scan(t, dst))
+	for rel, want := range hashByPath(scan(t, src)) {
+		if got := dstByPath[rel]; got != want {
+			t.Errorf("%s pulled entry = %+v, want %+v", rel, got, want)
+		}
+	}
+}
+
+func TestPushWithProgressParallelCancelReturnsNoManifest(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{"a.txt": "alpha-v1"}, "Skills/")
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v1: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push v1: %v", err)
+	}
+	manifestBefore := getBytes(t, fake, "Skills/manifest.json")
+
+	writeFiles(t, root.LocalPath, manyFiles(20, "cancel-%02d"))
+	writeFiles(t, root.LocalPath, map[string]string{"a.txt": "alpha-v2-longer"})
+	plan2, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v2: %v", err)
+	}
+
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var once sync.Once
+	rec := &eventRecorder{}
+	done := make(chan struct{})
+	var res Result
+	var perr error
+	go func() {
+		defer close(done)
+		res, perr = s.PushWithProgress(cctx, plan2, func(ev ProgressEvent) {
+			rec.record(ev)
+			once.Do(cancel)
+		})
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("PushWithProgress did not return within 10s after cancel (goroutine leak or hang)")
+	}
+	if !errors.Is(perr, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", perr)
+	}
+	if res.Written != 0 {
+		t.Errorf("Written = %d, want 0 (no manifest on cancel)", res.Written)
+	}
+	if len(rec.all()) < 1 {
+		t.Errorf("events = %+v, want at least the cancelling event", rec.all())
+	}
+	if after := getBytes(t, fake, "Skills/manifest.json"); !bytes.Equal(after, manifestBefore) {
+		t.Errorf("manifest overwritten despite cancel")
+	}
+}
+
+func TestPullWithProgressParallelCancelReturns(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	src := makeRoot(t, manyFiles(20, "pull-cancel-%02d"), "Skills/")
+	plan, err := s.Diff(ctx, src, scan(t, src))
+	if err != nil {
+		t.Fatalf("diff src: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push src: %v", err)
+	}
+	dst := config.Root{Name: "skills", LocalPath: t.TempDir(), RemotePrefix: "Skills/"}
+	plan2, err := s.Diff(ctx, dst, scan(t, dst))
+	if err != nil {
+		t.Fatalf("diff dst: %v", err)
+	}
+
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var once sync.Once
+	done := make(chan struct{})
+	var perr error
+	go func() {
+		defer close(done)
+		_, perr = s.PullWithProgress(cctx, plan2, func(ev ProgressEvent) {
+			once.Do(cancel)
+		})
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("PullWithProgress did not return within 10s after cancel (goroutine leak or hang)")
+	}
+	if !errors.Is(perr, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", perr)
 	}
 }

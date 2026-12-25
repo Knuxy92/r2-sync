@@ -3,8 +3,10 @@ package remote
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -191,5 +193,54 @@ func TestNewR2ErrorsNeverContainSecret(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), dummySecret) || strings.Contains(err.Error(), "dummy-access-key-id") {
 		t.Fatalf("NewR2 error leaks credential value: %v", err)
+	}
+}
+
+// Fake must be safe for concurrent Put/List/Get: parallel sync workers
+// hammer it from several goroutines at once.
+func TestFakeConcurrentPutListGet(t *testing.T) {
+	fake := NewFake()
+	ctx := context.Background()
+	const n = 64
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			key := fmt.Sprintf("k%02d", i)
+			body := fmt.Sprintf("value-%d", i)
+			if err := fake.Put(ctx, key, strings.NewReader(body), int64(len(body))); err != nil {
+				errs <- fmt.Errorf("Put(%q): %w", key, err)
+				return
+			}
+			objs, err := fake.List(ctx, "k")
+			if err != nil {
+				errs <- fmt.Errorf("List: %w", err)
+				return
+			}
+			if len(objs) == 0 {
+				errs <- fmt.Errorf("List(k) empty after Put(%q)", key)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	objs, err := fake.List(ctx, "k")
+	if err != nil {
+		t.Fatalf("final List: %v", err)
+	}
+	if len(objs) != n {
+		t.Fatalf("final List = %d objects, want %d", len(objs), n)
+	}
+	for i := 0; i < n; i++ {
+		key := fmt.Sprintf("k%02d", i)
+		if got := mustGet(t, fake, key); got != fmt.Sprintf("value-%d", i) {
+			t.Errorf("Get(%q) = %q, want %q", key, got, fmt.Sprintf("value-%d", i))
+		}
 	}
 }

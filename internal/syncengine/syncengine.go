@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"storage-cf/internal/config"
 	"storage-cf/internal/localtree"
@@ -90,10 +91,12 @@ const (
 )
 
 // ProgressEvent reports the outcome of one actionable file. Done and
-// Failed are cumulative up to and including this file; Total is the number
+// Failed are cumulative up to and including this event; Total is the number
 // of actionable files computed at the start of the operation. Err is nil
 // on success and holds that file's error (paths/keys only, never secrets)
-// on failure.
+// on failure. In the parallel WithProgress modes events may complete in
+// any order across files (Done/Failed cumulative counts, not file order,
+// are the contract); callbacks are never invoked concurrently.
 type ProgressEvent struct {
 	Action  ProgressAction
 	RelPath string
@@ -114,6 +117,10 @@ func NewSyncer(r remote.Remote) *Syncer {
 }
 
 const manifestVersion = 1
+
+// progressWorkers bounds concurrent file transfers in the WithProgress
+// push/pull modes. The legacy Push/Pull modes stay sequential.
+const progressWorkers = 8
 
 func normalizePrefix(prefix string) string {
 	if prefix != "" && !strings.HasSuffix(prefix, "/") {
@@ -296,6 +303,9 @@ func (s *Syncer) PushWithProgressSubset(ctx context.Context, plan Plan, only map
 }
 
 func (s *Syncer) push(ctx context.Context, plan Plan, only map[string]bool, onProgress func(ProgressEvent), continueOnError bool) (Result, error) {
+	if continueOnError {
+		return s.pushParallel(ctx, plan, only, onProgress)
+	}
 	if err := s.checkRemote(); err != nil {
 		return Result{}, err
 	}
@@ -444,6 +454,9 @@ func (s *Syncer) PullWithProgress(ctx context.Context, plan Plan, onProgress fun
 }
 
 func (s *Syncer) pull(ctx context.Context, plan Plan, onProgress func(ProgressEvent), continueOnError bool) (Result, error) {
+	if continueOnError {
+		return s.pullParallel(ctx, plan, onProgress)
+	}
 	if err := s.checkRemote(); err != nil {
 		return Result{}, err
 	}
@@ -569,4 +582,329 @@ func renameReplace(src, dst string) error {
 		return err
 	}
 	return os.Rename(src, dst)
+}
+
+// progressState accumulates Result counters for the parallel WithProgress
+// modes. The mutex serializes counter updates and callback invocation, so
+// every event carries a coherent Done/Failed snapshot and callbacks never
+// run concurrently.
+type progressState struct {
+	mu          sync.Mutex
+	done        int
+	uploaded    int
+	downloaded  int
+	written     int
+	failed      int
+	failedPaths []string
+	failedSet   map[string]bool
+}
+
+func (st *progressState) recordSuccess(action ProgressAction, rel string, total int, onProgress func(ProgressEvent), uploaded, downloaded, written int) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.done++
+	st.uploaded += uploaded
+	st.downloaded += downloaded
+	st.written += written
+	if onProgress != nil {
+		onProgress(ProgressEvent{Action: action, RelPath: rel, Done: st.done, Total: total, Failed: st.failed})
+	}
+}
+
+func (st *progressState) recordFailure(action ProgressAction, rel string, total int, onProgress func(ProgressEvent), ferr error, downloaded int) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.done++
+	st.downloaded += downloaded
+	st.failed++
+	st.failedPaths = append(st.failedPaths, rel)
+	if st.failedSet == nil {
+		st.failedSet = make(map[string]bool)
+	}
+	st.failedSet[rel] = true
+	if onProgress != nil {
+		onProgress(ProgressEvent{Action: action, RelPath: rel, Done: st.done, Total: total, Failed: st.failed, Err: ferr})
+	}
+}
+
+func (st *progressState) hasFailed(rel string) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.failedSet[rel]
+}
+
+func (st *progressState) result() Result {
+	st.mu.Lock()
+	var sorted []string
+	if st.failedPaths != nil {
+		sorted = append(sorted, st.failedPaths...)
+	}
+	res := Result{
+		Uploaded:    st.uploaded,
+		Downloaded:  st.downloaded,
+		Written:     st.written,
+		Failed:      st.failed,
+		FailedPaths: sorted,
+	}
+	st.mu.Unlock()
+	sort.Strings(sorted)
+	return res
+}
+
+// prepUpload re-hashes one entry and checks it against the scan, exactly
+// as uploadOne does before its present-object shortcut.
+func (s *Syncer) prepUpload(localRoot string, e PlanEntry) (string, int64, error) {
+	full := localPath(localRoot, e.RelPath)
+	sha, size, err := hashLocalFile(full)
+	if err != nil {
+		return "", 0, fmt.Errorf("sync: re-hash %q: %w", e.RelPath, err)
+	}
+	if sha != e.LocalSHA256 || size != e.LocalSize {
+		return "", 0, fmt.Errorf("sync: file %q changed since scan (scanned sha256=%s size=%d, current sha256=%s size=%d)", e.RelPath, e.LocalSHA256, e.LocalSize, sha, size)
+	}
+	return sha, size, nil
+}
+
+// putObjectFile opens and uploads one prepared entry, mirroring uploadOne.
+func (s *Syncer) putObjectFile(ctx context.Context, prefix, localRoot string, e PlanEntry, sha string, size int64) error {
+	full := localPath(localRoot, e.RelPath)
+	f, err := os.Open(full)
+	if err != nil {
+		return fmt.Errorf("sync: open %q for upload: %w", e.RelPath, err)
+	}
+	putErr := s.Remote.Put(ctx, objectKey(prefix, sha), f, size)
+	closeErr := f.Close()
+	if putErr != nil {
+		return fmt.Errorf("sync: upload %q to %q: %w", e.RelPath, objectKey(prefix, sha), putErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("sync: close %q after upload: %w", e.RelPath, closeErr)
+	}
+	return nil
+}
+
+type parallelPushJob struct {
+	entry PlanEntry
+	sha   string
+	size  int64
+}
+
+// pushParallel is the parallel form of PushWithProgress: preparation
+// (re-hash, present-object skip) runs sequentially in plan order, then up
+// to progressWorkers goroutines Put objects concurrently. Entries that
+// share one SHA-256 upload once (the first in plan order); duplicates
+// resolve from that primary's outcome so Result and the manifest match
+// the sequential result. Manifest assembly after every worker has joined
+// uses the same rules as the sequential push.
+func (s *Syncer) pushParallel(ctx context.Context, plan Plan, only map[string]bool, onProgress func(ProgressEvent)) (Result, error) {
+	if err := s.checkRemote(); err != nil {
+		return Result{}, err
+	}
+	prefix := plan.Root.RemotePrefix
+	inSubset := func(e PlanEntry) bool { return only == nil || only[e.RelPath] }
+	total := 0
+	for _, e := range plan.Entries {
+		if (e.Status == StatusLocalOnly || e.Status == StatusDiffers) && inSubset(e) {
+			total++
+		}
+	}
+	present, err := s.objectHashes(ctx, prefix)
+	if err != nil {
+		return Result{}, err
+	}
+
+	state := &progressState{}
+	type dupRef struct {
+		entry PlanEntry
+		sha   string
+	}
+	var queue []parallelPushJob
+	var dups []dupRef
+	queued := make(map[string]bool)
+	for _, e := range plan.Entries {
+		if err := ctx.Err(); err != nil {
+			return state.result(), err
+		}
+		if e.Status != StatusLocalOnly && e.Status != StatusDiffers {
+			continue
+		}
+		if !inSubset(e) {
+			continue
+		}
+		sha, size, perr := s.prepUpload(plan.Root.LocalPath, e)
+		if perr != nil {
+			state.recordFailure(ProgressPush, e.RelPath, total, onProgress, perr, 0)
+			continue
+		}
+		if present[sha] {
+			state.recordSuccess(ProgressPush, e.RelPath, total, onProgress, 0, 0, 0)
+			continue
+		}
+		if queued[sha] {
+			dups = append(dups, dupRef{entry: e, sha: sha})
+			continue
+		}
+		queued[sha] = true
+		queue = append(queue, parallelPushJob{entry: e, sha: sha, size: size})
+	}
+
+	jobs := make(chan parallelPushJob, len(queue))
+	for _, j := range queue {
+		jobs <- j
+	}
+	close(jobs)
+
+	var resMu sync.Mutex
+	primaryErr := make(map[string]error)
+	var uploadedSHAs []string
+	workers := progressWorkers
+	if len(queue) < workers {
+		workers = len(queue)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				if err := ctx.Err(); err != nil {
+					return
+				}
+				ferr := s.putObjectFile(ctx, prefix, plan.Root.LocalPath, job.entry, job.sha, job.size)
+				if ferr != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					resMu.Lock()
+					primaryErr[job.sha] = ferr
+					resMu.Unlock()
+					state.recordFailure(ProgressPush, job.entry.RelPath, total, onProgress, ferr, 0)
+					continue
+				}
+				resMu.Lock()
+				uploadedSHAs = append(uploadedSHAs, job.sha)
+				resMu.Unlock()
+				state.recordSuccess(ProgressPush, job.entry.RelPath, total, onProgress, 1, 0, 0)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return state.result(), err
+	}
+	for _, d := range dups {
+		if ferr, failed := primaryErr[d.sha]; failed {
+			state.recordFailure(ProgressPush, d.entry.RelPath, total, onProgress, ferr, 0)
+		} else {
+			state.recordSuccess(ProgressPush, d.entry.RelPath, total, onProgress, 0, 0, 0)
+		}
+		if err := ctx.Err(); err != nil {
+			return state.result(), err
+		}
+	}
+	for _, sha := range uploadedSHAs {
+		present[sha] = true
+	}
+
+	for _, e := range plan.Entries {
+		if e.Status != StatusRemoteOnly {
+			continue
+		}
+		if !present[e.RemoteSHA256] {
+			return state.result(), fmt.Errorf("sync: remote-only file %q references missing object %q; refusing to write manifest", e.RelPath, objectKey(prefix, e.RemoteSHA256))
+		}
+	}
+
+	// Manifest from the full plan, identical rules to the sequential push:
+	// unselected differs keeps its remote entry and unselected local-only
+	// stays out (see PushWithProgressSubset).
+	failed := func(rel string) bool { return state.hasFailed(rel) }
+	files := make([]ManifestEntry, 0, len(plan.Entries))
+	for _, e := range plan.Entries {
+		if failed(e.RelPath) && e.Status == StatusLocalOnly {
+			continue
+		}
+		if only != nil && e.Status == StatusLocalOnly && !only[e.RelPath] {
+			continue
+		}
+		switch {
+		case e.Status == StatusRemoteOnly:
+			files = append(files, ManifestEntry{Path: e.RelPath, SHA256: e.RemoteSHA256, Size: e.RemoteSize})
+		case e.Status == StatusDiffers && (failed(e.RelPath) || (only != nil && !only[e.RelPath])):
+			files = append(files, ManifestEntry{Path: e.RelPath, SHA256: e.RemoteSHA256, Size: e.RemoteSize})
+		default:
+			files = append(files, ManifestEntry{Path: e.RelPath, SHA256: e.LocalSHA256, Size: e.LocalSize})
+		}
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+
+	data, err := json.Marshal(Manifest{Version: manifestVersion, Files: files})
+	if err != nil {
+		return state.result(), fmt.Errorf("sync: encode manifest: %w", err)
+	}
+	key := manifestKey(prefix)
+	if err := s.Remote.Put(ctx, key, bytes.NewReader(data), int64(len(data))); err != nil {
+		return state.result(), fmt.Errorf("sync: write manifest %q: %w", key, err)
+	}
+	result := state.result()
+	result.Written = 1
+	return result, nil
+}
+
+// pullParallel is the parallel form of PullWithProgress: up to
+// progressWorkers goroutines run the unchanged downloadOne per file (each
+// with its own Result sink) and counters merge under lock.
+func (s *Syncer) pullParallel(ctx context.Context, plan Plan, onProgress func(ProgressEvent)) (Result, error) {
+	if err := s.checkRemote(); err != nil {
+		return Result{}, err
+	}
+	prefix := plan.Root.RemotePrefix
+	var actionable []PlanEntry
+	for _, e := range plan.Entries {
+		if e.Status == StatusDiffers || e.Status == StatusRemoteOnly {
+			actionable = append(actionable, e)
+		}
+	}
+	total := len(actionable)
+	state := &progressState{}
+
+	jobs := make(chan PlanEntry, len(actionable))
+	for _, e := range actionable {
+		jobs <- e
+	}
+	close(jobs)
+
+	workers := progressWorkers
+	if len(actionable) < workers {
+		workers = len(actionable)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for e := range jobs {
+				if err := ctx.Err(); err != nil {
+					return
+				}
+				var local Result
+				ferr := s.downloadOne(ctx, prefix, pullDest(plan.Root), e, &local)
+				if ferr != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					state.recordFailure(ProgressPull, e.RelPath, total, onProgress, ferr, local.Downloaded)
+					continue
+				}
+				state.recordSuccess(ProgressPull, e.RelPath, total, onProgress, 0, local.Downloaded, local.Written)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return state.result(), err
+	}
+	return state.result(), nil
 }
