@@ -91,3 +91,6 @@ Module ที่เสนอ — interface เล็ก, งานหนัก�
 - เสี่ยง: สองเครื่อง push ชนกัน — MVP ยอมรับ last-push-wins รายไฟล์, บันทึกไว้ใน plan
 - Rollback โค้ด: ยังไม่มี git ใน workspace — ถ้าต้องการ checkpoint ให้ `git init` เป็นขั้นแยก
   ต้องขอ approve ก่อน (เจ้าของบอกว่าเลิกใช้ git เพราะยุ่งยาก จึงไม่ตั้งเป็น default)
+- Step 9 DONE (Round 11-13b): TUI tree ตัวจริง (tuishell + Backend seam, progress/esc/subset,
+  manifest ไม่หลุดเมื่อส่ง subset) + config.yaml custom roots + Home probe สถานะ/last sync จริง;
+  internal/tui เดิมถูกลบแล้ว cmd/storage-cf ใช้ tuishell; พฤติกรรม List/LastModified บน R2 จริงยัง unverified

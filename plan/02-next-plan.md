@@ -53,3 +53,56 @@ Check: หลักฐานครบตาม Success Criteria ข้อ 2-6 �
 ทำ: สรุปวิธีใช้สั้น ๆ ให้เจ้าของ (ตำแหน่งไฟล์ .env, คำสั่ง build/run บน Windows+Linux,
 ข้อจำกัด last-push-wins และว่า MVP ไม่ลบไฟล์)
 Check: ทุก Success Criteria มี evidence ใน loop-log.md; ถ้าไม่ครบห้ามปิดงาน
+
+## Step 8 — TUI redesign: เปลือกหน้าจอ (shell-only, mock data) [DONE shell — Round 8 main-verified, รอ Approve จากผู้ใช้]
+ทำ: package ใหม่ internal/tuishell + cmd/tui-preview (binary แยก ไม่แทนของเดิม)
+หน้าตาตาม mockup ที่ผู้ใช้กำหนด: header + สรุปสถานะ (+ local / ~ differs / - remote / = synced)
+พร้อมสี, tree พับได้ ▸/▾ โชว์จำนวน+ขนาดรวมต่อโฟลเดอร์, checkbox [ ]/[x]/[-],
+แถวไฟล์มีขนาดขวาสุด, footer 2 บรรทัด (selected count+ขนาด | ตำแหน่ง cursor), ปุ่ม:
+tab สลับ root (mock 2 roots), j/k ย้าย, h/l พับ-กาง, space เลือก, a เลือกหมดที่เห็น,
+/ search, f วน filter (ค่าเริ่มต้นซ่อน synced), d เปิด diff pane รายไฟล์, r refresh (mock),
+p/P เปิด modal ยืนยัน (new/overwrite/delete + ขนาด, enter ยืนยัน, esc ยกเลิก),
+หน้k progress ปลอม (แถบ + ไฟล์ปัจจุบัน + failed, esc stop), ? help, q/ctrl+c ออก
+สี: +เขียว ~เหลือง -ฟ้า =เทา แดงเฉพาะ error/overwrite (lipgloss v2 ถ้าใช้ได้ ไม่ชน dep เดิม จะเช็คก่อน)
+Check: go test ./... ผ่าน (เทสต์ขับ Update ด้วย mock), build win+linux ของ cmd/tui-preview,
+กดดูจริงได้ด้วย go run ./cmd/tui-preview — ห้ามต่อ engine/R2/ไฟล์จริงในขั้นนี้เด็ดขาด
+Gate: ผู้ใช้เห็นหน้าจอจริงแล้ว Approve/แก้ทรงก่อนเริ่ม Step 9 — main ห้ามสั่ง wiring ก่อน Approve
+
+## Step 8b — หน้า Home/Welcome + Custom (shell ปลอม) [DONE shell — Round 9 main-verified, รอ Approve ภาพ]
+ทำ: เพิ่มหน้าจอแรกใน internal/tuishell ก่อนหน้ารายการ:
+- หัวข้อ Welcome Back! เป็นตัวอักษรบล็อก 3D (ตัวอักษรใหญ่แบบมีเงา ใช้ █ ไล่เฉด)
+  จอแคบให้ถอยเป็นตัวใหญ่ธรรมดา ห้ามล้นจอพัง
+- บรรทัดสถานะเชื่อมต่อ: จุดสี + ข้อความ (รอบนี้ mock เขียว "connected" โครงโค้ดรองรับสถานะจริงรอบ Step 9)
+- เมนู [ Skills ] [ Config ] [ โฟลเดอร์ Custom... ] เลื่อนด้วย j/k, enter เข้าหน้ารายการเดิม,
+  esc ในหน้ารายการกลับ Home, q/ctrl+c ออกทุกหน้า
+- Custom ปลอมโชว์ครบอาการ: อันปกติ (pullPath ว่าง -> ใช้ ~/Title + warning สีเหลืองใต้เมนู),
+  อัน PathTarget ว่าง -> ปุ่มเทา enter ไม่ได้ + เหตุผลใต้เมนู
+Check: เทสต์ขับ Update: เปิดมาเห็น Home, enter เข้า Skills, esc กลับ, อันเทาเข้าไม่ได้,
+build preview win+linux — ยังห้ามอ่าน config.yaml จริง/ต่อ R2 ในขั้นนี้
+
+## Step 9 — TUI redesign: ของจริง + Home สถานะจริง + config.yaml [DONE — Round 11,12,13a,13a-fix,13b ผ่าน main-verified, ดู loop-log.md]
+แยกทำ 3 รอบย่อย (Round 11/12/13) ห้ามรวมรอบเดียว:
+- 9a engine: ProgressEvent ต่อไฟล์ + callback, PushWithProgress/PullWithProgress แบบ
+  continue-on-error (ไฟล์ fail ไม่ลง manifest ว่าตรงกัน: local-only ที่ fail ไม่ใส่ manifest,
+  differs ที่ fail เก็บ hash เดิมของ remote), ctx cancel = หยุดกลางคันไม่เขียน manifest,
+  Push/Pull เดิมคงพฤติกรรม abort-on-error เป๊ะ (wrapper) ไม่ให้ smoke เก่าพัง
+- 9b config.yaml: โหลดไฟล์ config.yaml (cwd -> ข้าง exe แบบ .env) โครง custom[{title,des,
+  config{pathTarget,pullPath}}], validate -> warnings/disabled ตามกฎ Round 8 addendum,
+  Root เพิ่ม PullLocalPath (ว่าง=LocalPath เดิม) และ engine Pull ใช้ปลายทางนั้น,
+  prefix ของ Custom = <Title>/, ขยาย ~ เป็น home dir จริง
+- 9c wiring: tuishell เลิก mock (สร้าง tree จาก Plan จริง, selection อ้าง path),
+  Home สถานะ R2 จาก probe จริง + ชื่อผู้ใช้จาก OS + last sync จากเวลาแก้ manifest ฝั่ง R2,
+  cmd/storage-cf ใช้ tuishell แทน internal/tui เดิม (ลบของเดิมหลังเทสต์ wiring ผ่าน),
+  cmd/tui-preview ถอดหรือชี้ไปตัวจริงตามความเหมาะสมที่ main เคาะรอบนั้น
+  แยก 9c เป็น 13a/13b: 13a = Backend seam + ข้อมูล Plan จริง + progress/esc/subset + main สลับไป tuishell
+  (+ MockBackend ให้ preview/เทสต์ใช้ต่อ, ลบ internal/tui เดิม); 13b = Home probe สถานะ R2 จริง
+  (timeout, ไม่โชว์ error ดิบ) + last sync จาก manifest LastModified (remote.Object เพิ่ม UpdatedAt)
+
+ทำ: ต่อ tuishell เข้ากับข้อมูลจริงจาก Plan (สร้าง tree จาก entries, รวมจำนวน/ขนาดต่อโฟลเดอร์),
+engine เพิ่ม progress events ต่อไฟล์ + ctx cancel จาก esc + continue-on-error
+(ไฟล์ที่ fail ต้องไม่ถูกเขียนลง manifest ว่าตรงกัน: differs ที่ fail เก็บ hash เดิมของ remote,
+local-only ที่ fail ไม่ใส่ใน manifest), p/P ใช้ selection หรือ cursor row ตาม spec,
+modal แสดงตัวเลขจริง, progress bar ตัวเลขจริง, แทน internal/tui เดิมใน cmd/storage-cf
+Check: go vet/test ผ่าน; เทสต์ Fake: push บางส่วนกด esc หยุด -> manifest ถูกต้องตามไฟล์ที่สำเร็จ,
+ไฟล์ fail ยัง local-only/differs ใน diff รอบถัดไป; smoke R2 จริงเฉพาะ TEST prefix เหมือนเดิม
+

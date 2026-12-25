@@ -165,3 +165,131 @@ Next: Step 7 — ปิดงาน (สรุปใน usage.md + ประเ�
   sanitize ใน smoke จริง 2 รอบไม่มีค่าหลุด
 สถานะงาน: MVP พร้อมใช้แบบ manual — ขั้นต่อไปถ้าต้องการคือผู้ใช้ตรวจไฟล์ config หา secret เอง
 แล้วอนุมัติ Push Config//Skills/ จริงเป็น Step 8
+## Round 8 — 2026-12-25 (Diagnosis: Push ค้าง + แผน TUI redesign)
+อาการที่ผู้ใช้เจอ: กด Push แล้วหน้าจอค้างที่ loading... (599 ไฟล์ Skills/)
+สาเหตุ (ตรวจโค้ดจริงโดย main):
+- applyCmdFor รัน syncer.Push ทั้งก้อนใน Cmd เดียว, Push loop ทีละไฟล์แบบ sequential
+  (re-hash -> Put ทีละ object) — 599 ไฟล์ใช้เวลาหลักนาที ไม่มี progress callback เลย
+- ระหว่าง busy: q/esc/tab ใช้ไม่ได้ (busy guard) ออกได้เฉพาะ ctrl+c;
+  View แสดงได้แค่ "loading..." (effectiveStatus) จึงดูเหมือนค้าง
+- ปลอดภัยเมื่อ Ctrl+C กลางคัน: object ที่ Put ไปแล้วเป็น content-addressed
+  รอบหน้า objectHashes ข้ามไฟล์ที่มีอยู่แล้ว; manifest เขียนทีหลังสุด ยังไม่ถูกแตะ
+ข้อสรุป Fix ที่ต้องมีใน redesign: progress ต่อไฟล์แบบเรียลไทม์ + esc หยุดได้กลางคัน
+(ctx cancel) + นับ failed (continue-on-error พร้อม manifest ที่ไม่โกหกสถานะไฟล์ที่ fail)
+
+### แผน TUI redesign (spec จากผู้ใช้ 2026-12-25) — ดู 02-next-plan.md Step 8-9
+- หน้าหลัก: tree พับได้ (▸/▾), checkbox [ ]/[x]/[-], จำนวน+ขนาดรวมต่อโฟลเดอร์,
+  footer 2 บรรทัด, สรุปสถานะใช้สัญลักษณ์ + ~ - = พร้อมสี (เขียว/เหลือง/ฟ้า/เทา, แดงเฉพาะ error+overwrite)
+- Confirm เป็นกล่อง modal แสดง new/overwrite/delete + ขนาด ก่อนส่งจริงเสมอ
+- Progress bar ระหว่างส่ง + ชื่อไฟล์ปัจจุบัน + จำนวน failed + esc stop
+- พฤติกรรม: ไม่ได้เลือกอะไร -> p/P ทำกับแถวที่ cursor อยู่; f วน filter ทีละสถานะ
+  (ซ่อน synced เป็นค่าเริ่มต้น); แยก r=refresh ออกจาก d=diff pane รายไฟล์
+- ลำดับงานล็อกไว้: ทำ TUI เปล่า (mock data, ปุ่มขยับได้) ให้ผู้ใช้ตรวจหน้าตาก่อน
+  -> Approve -> ค่อยต่อ engine wiring จริง (Step 9) ห้ามข้ามขั้นนี้
+สถานะ: แผน + spec พร้อม ส่ง subagent ทำ shell-only (mock, ไม่แตะ R2/engine) ใน Round 8 นี้
+
+### Round 8 ผล shell (main-verified, รอ Approve จากผู้ใช้ — ยังไม่เริ่ม Step 9)
+- Subagent สร้าง internal/tuishell + cmd/tui-preview (mock ล้วน ไม่ import engine/remote),
+  เพิ่ม dep charm.land/lipgloss/v2 v2.1.1 (ไม่ชนของเดิม)
+- Main รันซ้ำ: gofmt ว่าง, go vet 0, go test -count=1 ./... ผ่านทุก package (tuishell 20 tests)
+- Main เรนเดอร์หน้าจอจริงจากโมเดล (80..100x24..32): list/modal/diff pane/progress/help ครบ
+  ภาพอยู่ในแชทของรอบนี้ (ไฟล์ชั่วคราวลบแล้ว working tree เหลือเฉพาะไฟล์งานจริง)
+- ตีความที่ต้องให้ผู้ใช้ยืนยัน: สัญลักษณ์รวมโฟลเดอร์ = majority (tie: differs>local>remote>synced),
+  filter เริ่ม hide-synced, diff pane 4 บรรทัด, progress จบเร็วเมื่อเป้าน้อย (tick 90ms/ไฟล์ mock)
+- สถานะ: รอ Approve หน้าตา -> ถ้าผ่านเริ่ม Step 9 (ต่อ engine จริง + progress events + esc cancel
+  + continue-on-error) เป็นแผนของ Round ถัดไป ห้ามเริ่มก่อน Approve
+### Round 8 addendum — ผู้ใช้ขอหน้า Home + Custom config (2026-12-25)
+ผู้ใช้อนุมัติทิศทาง TUI ใหม่แบบมีเงื่อนไข เพิ่ม 1 หน้าก่อนหน้ารายการ:
+- หน้า Home/Welcome: หัวข้อ "Welcome Back!" แบบตัวอักษร 3D, บรรทัดสถานะการเชื่อมต่อ R2
+  (สีบอกสถานะ), เมนูเลือกโฟลเดอร์ [ Skills ] [ Config ] [ Something ]
+- ระบบย่อย Custom ผ่าน config.yaml แยกไฟล์ รูปที่ผู้ใช้ให้:
+    Custom: Title / Des / Config{ PathTarget, pullPath }
+  กฎที่ผู้ใช้กำหนด: ไม่ใส่ PathTarget -> warning + ปุ่มเทา (unActivate) เข้าไม่ได้;
+  ไม่ใส่ pullPath -> ใช้ ~/TITLE อัตโนมัติ + warn ที่หน้า Welcome
+- การตีความของ main (รอผู้ใช้ยืนยัน/แก้ตอนตรวจภาพรอบหน้า):
+  PathTarget = โฟลเดอร์ต้นทาง local (สแกน/Push), pullPath = ปลายทาง local ตอน Pull,
+  remote prefix ของ Custom = <Title>/ โดยปริยาย, ไฟล์ชื่อ config.yaml หาแบบเดียวกับ .env
+  (cwd -> ข้าง exe) ในขั้นของจริง
+- ลำดับงาน: ทำ Home เป็น shell ปลอมใน tuishell ก่อน (Step 8b) ให้ผู้ใช้ตรวจภาพอีกรอบ
+  -> Approve -> Step 9 รวม config.yaml ตัวจริง + ต่อ engine (progress/esc/failed) ทีเดียว
+### Round 9 ผล Home shell (main-verified, รอ Approve ภาพ)
+- Subagent เพิ่ม modeHome ใน tuishell: banner 3D glyph 4 แถว+เงา (fallback Bold เมื่อจอกว้างไม่พอ),
+  สถานะ mockStatus เขียว, เมนู Skills/Config/Projects/SecretBox(เทา),
+  warnings block (pullPath default ~/Projects เป็นเหลือง, PathTarget ว่างเป็นแดง),
+  esc จาก List กลับ Home ตามลำดับเดิม, Projects เป็น root ที่ 3 เข้าจาก Home เท่านั้น
+- Main รันซ้ำ: fmt ว่าง, vet 0, test ทุก package ผ่าน (tuishell 25/25); เรนเดอร์ภาพจริง
+  100x32 / แคบ 40 / กด SecretBox แล้ว enter (blocked) / หน้ารายการ Projects — ครบในแชท
+- จุดที่ต้องให้ผู้ใช้ตัดสิน: ตัวบล็อก 3D อ่านยากในภาพข้อความ (สีจริงเห็นแยกเงาไหมต้องดู terminal)
+  และมีบรรทัด Welcome Back! ตัวธรรมดาซ้ำใต้แบนเนอร์ — ลบออกได้ถ้าไม่ชอบ
+- สถานะ: รอ Approve -> Step 9 (config.yaml จริง + probe สถานะ R2 + ต่อ engine progress/esc/failed)
+### Round 10 — ผู้ใช้สั่งแก้ Home (2026-12-25, รอภาพรอบแก้)
+ทรงที่ผู้ใช้กำหนดเอง:
+  storage-cf                                    * R2 connected (mock)
+  Welcome back, Knuxy92. Last sync 2 hours ago
+> Skills      ~/.agents/skills
+  Config      ~/.config/opencode
+- ตัดแบนเนอร์ 3D ทิ้ง ใช้บรรทัด Welcome back ตามร่าง (ชื่อผู้ใช้ + last sync เป็น mock fields ก่อน ของจริง Step 9)
+- เมนูทุกแถวฟอร์แมตเดียวกัน (ไม่มี [ วงเล็บ ] แบบเดิม) ชื่อจัดคอลัมน์ตรงกัน แถวที่เลือกนำด้วย >
+- ภาษาหน้า Home เป็นอังกฤษทั้งหมด (คำอธิบาย/warning/ข้อความเข้าไม่ได้) — Des ภาษาไทยใน mock เปลี่ยนเป็นอังกฤษ
+- [ ] checkbox ในหน้ารายการ tree เป็นคนละเรื่องกัน คงไว้เหมือนเดิม
+### Round 10 ผล Home (main-verified) + แยก Step 9 เป็น 9a/9b/9c
+- Subagent แก้เฉพาะ tuishell 3 ไฟล์: ลบ glyph 3D หมด, header storage-cf + สถานะชิดขวา,
+  Welcome back mock fields (Knuxy92 / Last sync 2 hours ago), เมนูฟอร์แมตเดียวคอลัมน์ path index 14
+  ทุกแถว, อังกฤษทั้งหน้า (Des ไทยเหลือ 0 บรรทัด)
+- Main รันซ้ำผ่านหมด (tuishell 25/25) + เรนเดอร์ 80/40/blocked ตรงร่างผู้ใช้ทุกจุด
+- ผู้ใช้สั่ง "continue" ถือเป็นไฟเขียวเดิน Step 9 ต่อ (ภาพรอบแก้ตรงร่างที่ผู้ใช้กำหนดเอง)
+- แยก Step 9: 9a engine progress/cancel/continue-on-error (Round 11),
+  9b config.yaml loader + Root.PullLocalPath + warnings (Round 12),
+  9c wire tuishell ข้อมูลจริง + probe สถานะ R2 + last sync + main ใช้ tuishell (Round 13)
+### Round 11 ผล 9a engine progress (main-verified PASS)
+- เพิ่ม ProgressEvent/ProgressAction + PushWithProgress/PullWithProgress (continue-on-error,
+  failed>0 คืน Result เต็ม+error nil, fatal/cancel คืน error), Result.Failed/FailedPaths;
+  Push/Pull เดิมเป็น wrapper abort-on-error พฤติกรรมเดิมเป๊ะ (เทสต์เดิมไม่แก้ assertion)
+- Manifest ซื่อสัตย์เมื่อมี failed: local-only ที่ fail ไม่ถูกใส่, differs ที่ fail เก็บ
+  RemoteSHA256/RemoteSize เดิม (ตรวจโค้ด + พิสูจน์ด้วย Diff รอบถัดไปในเทสต์); ctx cancel
+  หยุดกลางคันไม่เขียน manifest
+- syncengine 18/18, gofmt/vet/test ทุก package ผ่าน (main รันซ้ำ)
+- Seam เล็กที่ main รับทราบ: cancel หลังไฟล์สุดท้ายโหมดเดิมคืน bare ctx.Err() ทันที
+  (เดิมจะลอง Put manifest แล้วได้ wrapped error) — ปลอดภัยกว่า ไม่กระทบเทสต์เดิม
+Next: Round 12 (9b) — config.yaml loader + Root.PullLocalPath + engine Pull ใช้ปลายทางแยก
+### Round 12 ผล 9b config.yaml (main-verified PASS)
+- internal/customcfg ใหม่: Load (ไม่มีไฟล์=ว่างเปล่าไม่มี error, parse พัง error ไม่ dump เนื้อไฟล์)
+  + Resolve กฎ a-f ข้อความ DisabledReason/Note ล็อกตรงทุกตัว, expand ~, เช็คโฟลเดอร์จริง,
+  prefix=<Title>/, pullPath ว่าง -> ~/Title + Note; dep เดียว gopkg.in/yaml.v3 v3.0.1 ไม่ชน
+- config.Root เพิ่ม PullLocalPath (ว่าง=LocalPath), config.FindFile ใช้หา .env/config.yaml แบบเดียวกัน,
+  engine pullDest() ใช้ PullLocalPath, main ต่อ custom root (เฉพาะ enabled) ต่อท้าย DefaultRoots
+- customcfg 11/11, config 10/10, syncengine 19/19 (Pull แยกโฟลเดอร์ผ่าน); gofmt/vet/test ทุก package ผ่าน (main รันซ้ำ)
+- หมายเหตุที่ main รับ: ชื่อถูกจองตั้งแต่ยังไม่ disabled ด้วยเหตุ PathTarget (ตีความตามตัวอักษรข้อ c);
+  แขน exe-dir ของ FindFile ไม่ได้เทสต์ตรง (เหตุผลในเทสต์)
+Next: Round 13a (9c ส่วนแรก) — tuishell ต่อ Backend จริง: Plan จริง, Push/Pull subset + progress + esc cancel, main ใช้ tuishell, ลบ internal/tui เดิม; 13b หลังนั้น probe สถานะ/last sync จริง
+### Round 13a ผล wire tuishell (main-verified แบบมีเงื่อนไข — ติดบั๊ก subset-manifest)
+- tuishell ต่อ Backend seam จริง (DTO/interface/MockBackend คงหน้าตา mock เดิม), Plan จาก engine จริง,
+  selection ใช้ path, progress ผ่าน channel + reader Cmd, esc cancel, opDone refresh; main ใช้ tuishell
+  ผ่าน cmd/storage-cf/backend.go (sanitize error แบบเดียวกับ r2smoke); internal/tui ถูกลบ (grep ref=0)
+- Main รันซ้ำ: gofmt/vet/test ผ่านทุก package (cmd/storage-cf มีเทสต์แล้ว)
+- BUG ที่ subagent รายงานเองและ main ยืนยันเชิงโครงสร้าง: backend กรอง plan เหลือเฉพาะ subset
+  ก่อนเรียก PushWithProgress -> engine เขียน manifest จาก plan ที่กรองแล้ว -> ไฟล์ที่ไม่ได้เลือก
+  (รวม synced และ remote-only) หลุดจาก manifest; ห้ามใช้ Push จริงจนกว่าแก้เสร็จ
+Next: Round 13a-fix — engine เพิ่ม PushWithProgressSubset (manifest สร้างจาก plan เต็ม, ส่งเฉพาะ subset)
+  + backend สลับไปใช้วิธีนั้น + แก้เทสต์ subset ให้ล็อกพฤติกรรมที่ถูก; เสร็จแล้วค่อย 13b probe/last sync
+### Round 13a-fix ผล subset manifest (main-verified PASS)
+- syncengine เพิ่ม PushWithProgressSubset: manifest สร้างจาก plan เต็มเสมอ (synced->local,
+  remote-only คงเดิม+เช็ค fatal, local-only ไม่เลือก/fail ไม่ใส่, differs ไม่เลือก/fail คง remote เดิม),
+  only=nil = พฤติกรรมเดิมเป๊ะ; backend Push สลับไปใช้วิธีนี้ (Pull คงกรอง plan ได้เพราะไม่เขียน manifest)
+- syncengine 19->22 เทสต์ (subset ครบสถานะพิสูจน์ด้วย Diff รอบถัดไป, differs fail คง hash เดิม, cancel ไม่ทับ manifest),
+  backend_test แก้ assertion subset ที่เคยล็อกบั๊กให้เป็นพฤติกรรมถูก; gofmt/vet/test ผ่านทุก package (main รันซ้ำ + อ่านโค้ดจริง)
+Next: Round 13b — Home probe สถานะ R2 จริง (timeout, ไม่โชว์ error ดิบ) + last sync จาก manifest UpdatedAt (remote.Object เพิ่มฟิลด์) แล้ว commit checkpoint ปิด Step 9
+### Round 13b ผล Home probe (main-verified PASS) — ปิด Step 9
+- remote.Object เพิ่ม UpdatedAt (R2: info.LastModified ยืนยันจาก go doc, Fake: ประทับตอน Put)
+- backend.Home probe จริง: sub-ctx timeout 4s, root แรก error = disconnected (คืน HomeData error=nil
+  ไม่โชว์ error ดิบ), สำเร็จไล่ manifest ทุก root หา UpdatedAt สูงสุดเป็น LastSync, ไม่มี root ไม่แตะ network
+- tuishell ฝั่งจริงถูกต้องอยู่แล้ว (* R2 connected เขียว / * R2 disconnected แดง) เติมเทสต์พิสูจน์; ไม่แตะ syncengine
+- gofmt/vet/test/build linux ผ่านทุก package (main รันซ้ำ + อ่าน probe code จริง)
+- UNVERIFIED: List/LastModified บน bucket จริง + timeout กับ remote ช้าจริง (รอบนี้ stub/Fake ล้วน)
+- Git checkpoint: commit ปิด Step 9 แยกตามก้อน (core engine+config / tui wiring / plan docs) — ดู hash ท้ายรายการนี้ในแชทสรุปงาน
+Next: ผู้ใช้ตรวจไฟล์ AGENTS.md/opencode.jsonc หา secret เองก่อนอนุมัติ Push Config ของจริงครั้งแรก; ลองรันไบนารีจริง (Home probe จะคุย R2 จริงครั้งแรก — ตอนนั้น LastModified ของจริงยัง unverified จนกว่าจะเห็นกับตา)
+
+
+
+
+
