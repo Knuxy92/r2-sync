@@ -1,0 +1,4 @@
+.env
+*.exe
+/storage-cf
+/storage-cf.exe

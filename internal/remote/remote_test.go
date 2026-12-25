@@ -1,0 +1,161 @@
+package remote
+
+import (
+	"context"
+	"errors"
+	"io"
+	"reflect"
+	"strings"
+	"testing"
+
+	"storage-cf/internal/config"
+)
+
+func mustPut(t *testing.T, r Remote, key, body string) {
+	t.Helper()
+	if err := r.Put(context.Background(), key, strings.NewReader(body), int64(len(body))); err != nil {
+		t.Fatalf("Put(%q): %v", key, err)
+	}
+}
+
+func mustGet(t *testing.T, r Remote, key string) string {
+	t.Helper()
+	rc, err := r.Get(context.Background(), key)
+	if err != nil {
+		t.Fatalf("Get(%q): %v", key, err)
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("read Get(%q): %v", key, err)
+	}
+	return string(data)
+}
+
+func TestFakeRoundTrip(t *testing.T) {
+	fake := NewFake()
+	mustPut(t, fake, "Skills/hello.txt", "hello, r2")
+
+	if got := mustGet(t, fake, "Skills/hello.txt"); got != "hello, r2" {
+		t.Fatalf("round-trip bytes = %q, want %q", got, "hello, r2")
+	}
+}
+
+// Two Gets must not share state: draining the first must not affect the second.
+func TestFakeGetIndependentCopy(t *testing.T) {
+	fake := NewFake()
+	mustPut(t, fake, "k", "abcdef")
+
+	first := mustGet(t, fake, "k")
+	second := mustGet(t, fake, "k")
+	if first != "abcdef" || second != "abcdef" {
+		t.Fatalf("independent gets = %q, %q; want both %q", first, second, "abcdef")
+	}
+}
+
+func TestFakeListPrefixFilteringAndSorting(t *testing.T) {
+	fake := NewFake()
+	mustPut(t, fake, "Skills/b.txt", "bb")
+	mustPut(t, fake, "Config/opencode.jsonc", "{}")
+	mustPut(t, fake, "Skills/a.txt", "a")
+	mustPut(t, fake, "Skills/sub/c.txt", "ccc")
+
+	got, err := fake.List(context.Background(), "Skills/")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	want := []Object{
+		{Key: "Skills/a.txt", Size: 1},
+		{Key: "Skills/b.txt", Size: 2},
+		{Key: "Skills/sub/c.txt", Size: 3},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("List(Skills/) = %+v, want %+v", got, want)
+	}
+
+	all, err := fake.List(context.Background(), "")
+	if err != nil {
+		t.Fatalf("List(all): %v", err)
+	}
+	if len(all) != 4 {
+		t.Fatalf("List(all) returned %d objects, want 4: %+v", len(all), all)
+	}
+}
+
+func TestFakeGetMissingIsErrNotExist(t *testing.T) {
+	fake := NewFake()
+	rc, err := fake.Get(context.Background(), "Skills/nope.txt")
+	if err == nil {
+		t.Fatal("Get(missing) succeeded, want ErrNotExist")
+	}
+	if !errors.Is(err, ErrNotExist) {
+		t.Fatalf("Get(missing) error = %v, want errors.Is(err, ErrNotExist)", err)
+	}
+	if rc != nil {
+		t.Fatal("Get(missing) returned a non-nil reader")
+	}
+}
+
+func TestFakePutOverwriteSameKey(t *testing.T) {
+	fake := NewFake()
+	mustPut(t, fake, "k", "first")
+	mustPut(t, fake, "k", "second-value")
+
+	if got := mustGet(t, fake, "k"); got != "second-value" {
+		t.Fatalf("after overwrite Get = %q, want %q", got, "second-value")
+	}
+	objects, err := fake.List(context.Background(), "")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	want := []Object{{Key: "k", Size: int64(len("second-value"))}}
+	if !reflect.DeepEqual(objects, want) {
+		t.Fatalf("List after overwrite = %+v, want %+v", objects, want)
+	}
+}
+
+// Construction must succeed with dummy credentials and must not dial:
+// NewR2 only builds the client, it performs no network I/O.
+func TestNewR2WithDummyConfigDoesNotDial(t *testing.T) {
+	cfg := &config.Config{
+		AccessKeyID:     "dummy-access-key-id",
+		SecretAccessKey: "dummy-secret-access-key",
+		BucketName:      "dummy-bucket",
+		AccountID:       "dummy-account-id",
+	}
+	r, err := NewR2(cfg)
+	if err != nil {
+		t.Fatalf("NewR2(dummy): %v", err)
+	}
+	if r == nil {
+		t.Fatal("NewR2(dummy) returned nil adapter")
+	}
+	if r.bucket != "dummy-bucket" {
+		t.Fatalf("adapter bucket = %q, want %q", r.bucket, "dummy-bucket")
+	}
+	var _ Remote = r
+}
+
+func TestNewR2ErrorsNeverContainSecret(t *testing.T) {
+	const dummySecret = "dummy-secret-access-key"
+
+	if _, err := NewR2(nil); err == nil {
+		t.Fatal("NewR2(nil) succeeded, want error")
+	} else if strings.Contains(err.Error(), dummySecret) {
+		t.Fatalf("NewR2(nil) error leaks secret: %v", err)
+	}
+
+	cfg := &config.Config{
+		AccessKeyID:     "dummy-access-key-id",
+		SecretAccessKey: dummySecret,
+		BucketName:      "dummy-bucket",
+		// AccountID left empty so Endpoint() is empty and construction fails.
+	}
+	_, err := NewR2(cfg)
+	if err == nil {
+		t.Fatal("NewR2(empty account) succeeded, want error")
+	}
+	if strings.Contains(err.Error(), dummySecret) || strings.Contains(err.Error(), "dummy-access-key-id") {
+		t.Fatalf("NewR2 error leaks credential value: %v", err)
+	}
+}
