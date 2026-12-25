@@ -501,6 +501,23 @@ Next: Round 25 dispatch — subagent ทำ rename ทั้งระบบ (ไ
 - เพิ่ม .env.example (4 key ค่าว่าง placeholder เท่านั้น ไม่มีค่าจริง)
 - UNVERIFIED: หัวจอ r2-sync บน terminal จริง, Linux runtime (build อย่างเดียว)
 Next: ออก release v1.0.1 พร้อม binary ชื่อ r2-sync (เก็บ v1.0.0 เป็นประวัติ) แล้วย้ายโฟลเดอร์ workspace Storage-cf -> r2-sync เป็นขั้นสุดท้าย; งานค้างเดิม Push Config จริงครั้งแรกต้องตรวจ secret เองก่อน + approve แยก
+### Round 26 — Zero-trust audit แบบ read-only (dead code + edge cases)
+ผู้ใช้สั่ง: ไล่ scan codebase ตัวเอง เช็ค dead code ที่ลืมลบ + ระบบอาจ error ใน edge ใดได้บ้าง + หาทางรับมือ เริ่ม read-only ก่อน fan out กระจาย subagent อ่านได้เลย
+Skill ที่ใช้: zero-trust (Explicit Verification / Least Privilege / Assume Breach; checklist IAM, Network & Micro-segmentation, Data Protection & Secrets, Monitoring & Logging)
+ขอบเขต 4 แขนขนาน: A) dead code + dependency hygiene + โค้ดซ้ำ, B) syncengine/remote/share correctness + error/cancel/race edges, C) config/customcfg/localtree filesystem & parsing edges, D) tuishell/backend/cmd panic risks + secret leakage ทุก output path
+กติกา: read-only ล้วน ห้ามแก้ไฟล์/commit; ทุก finding ต้องมี file:line + scenario ที่พังได้ + mitigation 1 บรรทัด + severity (Critical/High/Medium/Low/Info); dead code แยกหมวดชัดเจน; ห้ามเดาโดยไม่มีหลักฐานโค้ด
+Next: รอผล 4 แขน -> main spot-check ทุกข้ออ้าง(file:line จริง) -> สรุป gap analysis + exec summary ตามฟอร์แมต zero-trust เสนอผู้ใช้เคาะ fix rounds ตามความเสี่ยง (รอบนี้ไม่แก้จนกว่าผู้ใช้สั่ง)
+### Round 26 ผล audit read-only (main-verified, 4 แขน)
+- B sync/remote/share: High 5 (hash กับ Put เปิดไฟล์คนละรอบไม่มี verify หลัง Put; synced ที่ object หายไม่ถูกซ่อมเอง; LoadManifest ไม่ validate path/sha/version -> manifest ปลอม entry ../../ เขียนนอก pullDest ได้; manifest Put ไม่มีกลไกกันเขียนทับข้าม 2 instance; exclude .env/.git/nodeModules เทียบ case-sensitive บน Windows), Medium 11, Low 6, Info 1 — รายละเอียด file:line อยู่ในรายงานแชท/บทสนทนา audit
+- C config/localtree/customcfg: Medium 8 (inline comment ใน .env ไหลเป็นส่วนของค่า; env ไม่ TrimSpace ชนะไฟล์ด้วยค่าว่างล้วน; WriteEnvFile O_TRUNC เขียนทับตรง ๆ ไม่มี temp+rename; yaml ไม่เปิด KnownFields สะกดผิดเงียบ; config.yaml พังแล้ว exit ทั้งแอปไม่มี degraded mode; Scan abort ทั้ง root เมื่อไฟล์เดียวอ่านไม่ได้; Resolve Stat ขัดกับ Scan Lstat เรื่อง symlink root; .env/.git exact-case), Low ~14 (BOM, key ซ้ำเงียบ, export tab, perm Windows, containment ~/../, seen จองชื่อก่อนเวลา ฯลฯ)
+- D tuishell/backend/cmd: Medium 1 (terminal escape injection ผ่านชื่อไฟล์เพราะ truncateRunes ไม่ strip control), Low 9 (push/pull channel ไม่มี Once guard แบบ share, root() nil latent, status index, paste ไม่จำกัดขนาด, URL เต็มอยู่ใน OSC8 stream, bullet บอกความยาว secret, startup stderr ไม่ sanitize), Info 4 (credential เดียวสิทธิ์ทั้ง bucket, ไม่มี audit log, plaintext บน R2, bearer link anyone-with-link)
+- A dead code/deps: Low/Info ~10 รายการ (share mode aliases, actionKind.verb(), backend.homeDir field, RemoteObjectMissing chain ทั้งสายที่ usage.md:38,43 ยังอ้าง marker MISSING-OBJ ซึ่งไม่มีในโค้ดแล้ว, ProgressEvent.Action อ่านแค่ในเทสต์, legacy sequential Push/Pull + แขน continue-on-error ที่ unreachable ผูกกับ r2smoke ไว้, cmd/tui-preview + MockBackend demo surface) + โค้ดซ้ำเสี่ยงสุดคือ sanitize error เหมือนเป๊ะ 3 ที่ (drift = secret leak) ส่วน validate mirror ข้าม seam ตั้งใจและปลอดภัยกว่า; go mod tidy สะอาด dep ทั้ง 6 ใช้จริง, TODO/FIXME=0, panic() นอกเทสต์=0
+- Main spot-check จากโค้ดจริงยืนยัน: LoadManifest parse+sort อย่างเดียวไม่มี validate, localPath Join ตรงจาก manifest rel, manifest Put unconditional ทั้งสองสาย, WriteEnvFile O_TRUNC 0600 เขียนตรง, env value() ไม่ trim, yaml.Unmarshal เปล่า, Resolve Stat ขัด Lstat, seen จองก่อนเช็ค PathTarget, root() fallback ไม่กัน nil element, truncateRunes ไม่ strip control, startup errors พิมพ์ดิบทุกจุด
+Next: ผู้ใช้เคาะขอบเขต fix rounds จาก gap analysis (Round 26 เป็น read-only ล้วน ไม่มีการแก้โค้ด)
+### Round 26 เคาะแล้ว: เก็บรายงานก่อน ยังไม่แก้
+- ผู้ใช้เลือก "เก็บรายงานก่อน ยังไม่แก้" จาก gap analysis — Round 26 จบแบบ read-only ไม่มีการแก้โค้ดใด ๆ ทั้งสิ้น (working tree มีเฉพาะ loop-log ที่ main ลงบันทึก)
+- Findings ทั้งชุดเป็น backlog ใน log นี้แล้ว: High 5 (B), Medium (B 11 / C 8 / D 1), Low ~29 รวม, dead code/duplication ~10 รายการ, Info zero-trust 4 (token สิทธิ์เดียวทั้ง bucket / plaintext บน R2 / ไม่มี audit log / bearer link) — เปิด fix round เมื่อไหร่ให้เริ่มจาก High ของ B ตามลำดับในรายงาน
+Next: รอผู้ใช้สั่งเปิด fix round (27a Highs ก่อนตามคำแนะนำ) ค่อย dispatch subagent
 
 
 
