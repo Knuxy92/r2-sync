@@ -300,6 +300,28 @@ Next: ผู้ใช้ตรวจไฟล์ AGENTS.md/opencode.jsonc หา
 - ทางแก้ที่บอกผู้ใช้ (ไม่ต้องแก้โค้ด/ไม่ต้องลบ): เข้า Skills กด A เลือกทุกไฟล์แล้ว Push —
   engine ข้าม object hash ที่มีแล้วและเขียน manifest ครบทุกไฟล์, เปิดใหม่จะเห็น synced
 Next: รอผู้ใช้ Push ครบด้วย A แล้วเปิดตรวจ synced; ถ้าต้องการฟีเจอร์เช็ค/adopt object กำพร้าโดยตรงเป็นงานแยกค่อย Round ถัดไป
+### Round 15 — parallel transfer (ผู้ใช้ขอ Multi ให้เร็วกว่า, รอทำ)
+- ปัญหา: Push/Pull โหมด WithProgress วิ่ง sequential ทีละไฟล์ (597 ไฟล์ช้า)
+- ดีไซน์ล็อก: worker pool 8 ตัวเฉพาะ PushWithProgress/PullWithProgress/PushWithProgressSubset;
+  Push/Pull legacy (abort-on-error) + r2smoke คง sequential เป๊ะ; manifest/cancel/continue-on-error
+  semantics เดิมครบ (manifest จาก plan เต็ม, fail ไม่โกหก, cancel ไม่เขียน manifest);
+  Fake ต้อง mutex กัน race; FailedPaths เรียงก่อน return ในโหมดขนาน; minio Client ใช้หลาย goroutine พร้อมกัน
+  (ยืนยัน thread-safe จาก docs ก่อน — ไม่แน่ใจให้ใช้ 4 ตัวแล้วรายงาน); event ลำดับไม่รับประกัน
+  (นับ Done/Total/Failed สะสมเป็นหลัก) — เทสต์เดิมที่ผูกลำดับ event ให้แก้เป็น order-insensitive
+Next: Round 15 dispatch — syncengine parallel + Fake mutex + backend/tuishell callback ปลอดภัยตามโครงสร้างเดิม (channel รับหลาย sender ได้อยู่แล้ว)
+### Round 15 ผล parallel transfer (main-verified PASS แบบมีข้อจำกัดที่บันทึก)
+- pushParallel/pullParallel workers=8 เฉพาะโหมด WithProgress; legacy sequential แยกทางชัด
+  (dispatch 3 บรรทัด โค้เดเดิมไม่แตะ); prep sequential (re-hash/dedupe SHA) แล้ว Put ขนาน;
+  callback ถูก serialize ใต้ lock ของ progressState จึงไม่มี concurrent callback;
+  manifest assembly กฎเดิมเป๊ะหลัง join, cancel ไม่เขียน manifest, FailedPaths sort แล้ว
+- Fake มี sync.Mutex อยู่แล้วตั้งแต่ก่อนหน้า (Premise โจทย์ไม่ตรงโค้ดจริง) เพิ่มเทสต์ concurrent 64 goroutine แทน
+- minio-go v7.4.1 thread-safe จากหลักฐาน source ใน module cache (Credentials mutex,
+  bucketLocCache sync.Map, singleflight, http.Client stdlib; setter ที่ mutate ไม่ถูกเรียก) — ใช้ 8 ตัวตามโจทย์
+- Main รันซ้ำ: gofmt/vet/test ทุก package + stress syncengine/remote x3 ผ่านหมด
+- UNVERIFIED: go test -race รันไม่ได้บนเครื่องนี้ (ไม่มี gcc/clang — ลองทั้ง main/subagent ตรงกัน)
+  ชดเชยด้วย stress x3 + callback serialization; minio ขนานบน R2 จริงจะพิสูจน์ตอนผู้ใช้ Push จริงรอบถัดไป
+  (fail mode ปลอดภัย: ไฟล์ที่พังไม่ลง manifest ว่าซิงค์ Push ซ้ำจะส่งใหม่)
+Next: ผู้ใช้ลอง Push ชุดใหญ่ด้วยตัวขนานเทียบความเร็ว; งานค้างเดิม: ตรวจไฟล์ opencode หา secret ก่อน Push Config จริงครั้งแรก
 
 
 
