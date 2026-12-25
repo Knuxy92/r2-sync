@@ -106,3 +106,26 @@ modal แสดงตัวเลขจริง, progress bar ตัวเล�
 Check: go vet/test ผ่าน; เทสต์ Fake: push บางส่วนกด esc หยุด -> manifest ถูกต้องตามไฟล์ที่สำเร็จ,
 ไฟล์ fail ยัง local-only/differs ใน diff รอบถัดไป; smoke R2 จริงเฉพาะ TEST prefix เหมือนเดิม
 
+## Step 11 — Share Service: แชร์ไฟล์/โฟลเดอร์ด้วยลิงก์หมดอายุ 1h–7d ผ่าน drag-drop [อนุมัติแล้ว — ค่าเริ่มต้นตามแผนทุกข้อ]
+Goal: โยนไฟล์/โฟลเดอร์เข้า terminal -> อัปขึ้น R2 ใต้ Share/<id>/ -> ได้ presigned URL หมดอายุตามขั้นบันไดที่เลือก (1h 3h 5h 1d 3d 7d) โดยโฟลเดอร์ที่แชร์ตัดไฟล์ต้องห้ามตามกฎใน config.yaml อัตโนมัติ
+Scope: In = โมดูล internal/share ใหม่ (เดินไฟล์+นโยบาย exclude+zip โฟลเดอร์+อัป+presign), seam Presigner/Deleter แบบ optional ใน internal/remote, ส่วน share.exclude ใน config.yaml (รายกฎเปิด/ปิดได้ ค่าเริ่มต้นเปิดทุกกฎ), tuishell รับ drop/paste path + หน้าเลือกเวลา/ยืนยัน/progress/ผลลิงก์, backend.Share, usage.md
+Scope: Out = พฤติกรรม Push/Pull/Diff เดิม, หน้าเว็บ share page, auto-cleanup object หมดอายุในรอบแรก (object ค้างจนลบเองหรือตั้ง lifecycle rule ที่ R2 dashboard), แตะ R2 จริงจนกว่าจะ approve ขั้น smoke แยก
+Findings:
+- Remote seam มีแค่ List/Get/Put (internal/remote/remote.go) — ไม่มี presign/delete ต้องเติมแบบ optional interface เพื่อไม่พัง adapter เดิม
+- Bubble Tea v2.4.1 เปิด bracketed paste อยู่แล้ว การโยนไฟล์ใส่ terminal จึงมาเป็น PasteMsg ข้อความ path ได้เลย แต่ updatePaste (tuishell.go:1155) ปัจจุบันรับเฉพาะ setup/search และ sanitize ตัด newline ทิ้ง — path หลายบรรทัดต้อง parse จากข้อความดิบแยกอีกทาง
+- customcfg.File (internal/customcfg/customcfg.go) มีแค่ Custom เติม field Share ได้ โหลด config.yaml ไฟล์เดียวกับ .env (cwd -> ข้าง exe)
+- localtree ตัด .env/.git แบบ hard-code (localtree.go:54,59,90) ใช้ตรง ๆ ไม่ได้เพราะ share ต้องการ toggle รายกฎ + เดิน path อิสระนอก root -> walker ใหม่ใน share
+- minio PresignedGetObject ใช้กับ R2 ได้ตามมาตรฐาน S3 และเพดาน presign คือ 7 วันเป๊ะ ตรงขั้นบันไดสูงสุดที่ขอ — ยัง unverified บน R2 จริงจนถึงขั้น smoke; archive/zip เป็น stdlib ไม่ต้องเพิ่ม dep
+Approach:
+- Presigned URL ไม่ใช่ public bucket: ลิงก์หมดอายุเอง ไม่ต้องเปิด bucket เป็น public. ทางเลือกที่แพ้: public URL (เปิดทั้ง bucket ไม่หมดอายุ), อัปแยกไฟล์ในโฟลเดอร์แล้วแจกหลาย URL (รกผู้รับ)
+- โฟลเดอร์ zip ก้อนเดียวก่อนอัป (stream ลง temp file + ลบ temp ทิ้งหลังอัป) ได้ URL เดียว ไฟล์เดี่ยวอัปตรง ๆ ใต้ Share/<random12hex>/ เช่นกัน
+Steps:
+1. Round 19a internal/remote: optional Presigner{PresignGet(ctx,key,expiry)} + Deleter{Delete(ctx,key)}; R2 ใช้ PresignedGetObject/RemoveObject, Fake คืน URL ปลอม deterministic + ลบจริง — Check: เทสต์ remote ผ่าน, ไม่มี network ในเทสต์
+2. Round 19b internal/share: รับ paths -> Stat แยกไฟล์/โฟลเดอร์ -> เดินตามนโยบาย -> zip โฟลเดอร์ลง temp -> อัป Share/<id>/ + progress callback รายไฟล์ -> ผล {ID, Items, SkippedSummary} — Check: เทสต์ temp dirs (ไฟล์เดี่ยว, โฟลเดอร์ซ้อน, ทุกกฎ exclude, zip อ่านกลับเนื้อหาตรง)
+3. Round 19c config.yaml share.exclude: ResolveShare คืน policy ค่าเริ่มต้นเปิดทุกกฎ เสนอกฎ: envFiles(ล็อก), secretKeys .pem/.key(ล็อก), vcs(.git/.svn/.hg), nodeModules, buildOutputs(dist/build/out/target/.next/.cache), pythonCache(__pycache__/venv/.venv), osJunk(.DS_Store/Thumbs.db/desktop.ini), logsTemp(*.log/*.tmp) — Check: เทสต์ customcfg (ไม่มี section = เปิดทุกกฎ, ปิดรายกฎมีผลเฉพาะกฎนั้น)
+4. Round 20 tuishell+backend: PasteMsg นอกช่องกรอก = drop paths (parse ดิบ: แยกบรรทัด, ตัด quote, unescape, ใช้เฉพาะ path ที่มีจริง) -> หน้า confirm (รายการ+ขนาดรวม+สรุปถูกตัดตามกฎ+picker เวลา tab/ลูกศร/เลข 1-6 ค่าเริ่มต้น 1d) -> progress -> หน้าผล URL+หมดอายุ+เตือนใครมีลิงก์โหลดได้ (กด d ลบทิ้ง revoke) — Check: เทสต์ synthetic paste, esc ไม่เรียกอัป, .env ในโฟลเดอร์ที่ drop ไม่หลุดไป Fake
+5. Round 21 usage.md + smoke R2 จริง (approve แยกก่อนรัน): แชร์ dummy ขึ้น ShareTest/<id>/ โหลด URL กลับ hash ตรง แล้วลบเกลี้ยง — Check: หลักฐานรันจริง + cleanup เหลือ 0
+Risks: รูปแบบ path จาก drag-drop ต่างตาม terminal/OS (quote/escape) -> parser ระวัง + ใช้ path ที่มีจริงเท่านั้นแล้วบอกจำนวนที่ทิ้ง; presign บน R2 อาจคลาดจาก S3 -> smoke จริงก่อนใช้ fail แล้วลบ object ทิ้งไม่ค้าง; โฟลเดอร์ใหญ่ zip กิน disk temp -> stream ไม่ถือ memory; URL หลุดใครก็โหลดได้จนหมดเวลา -> เตือนบนหน้าผล + default 1d + revoke ด้วย d
+Success: โยนไฟล์เดี่ยวเข้า terminal ได้ URL โหลดกลับเนื้อหาตรง; โฟลเดอร์ปน node_modules/dist/.env แชร์แล้วไม่มีไฟล์เหล่านั้นใน zip; ปิดกฎใน yaml แล้วไฟล์กฎนั้นกลับมาแชร์ได้ (ยกเว้นกฎล็อก); เลือก 7d ได้ไม่เกินเพดาน esc ยกเลิกไม่มี object ขึ้น; เทสต์ทุก package ผ่าน + smoke R2 จริง 1 ครั้งปลายทาง
+Assumptions/Open (รอเคาะ): 1) โฟลเดอร์แบบ zip ก้อนเดียว (แนะนำ) หรือลิงก์รายไฟล์? 2) default เวลา = 1d โอเคไหม? 3) .env/.pem/.key ล็อกตัดห้ามปิดใน yaml (แนะนำ) หรือปิดได้หมด? 4) เปิด share ด้วย drag-drop อย่างเดียวพอรอบแรก หรือต้องมีปุ่มพิมพ์ path เองด้วย? 5) object หลังหมดอายุค้างใน bucket ก่อนรอบแรกยอมรับไหม?
+

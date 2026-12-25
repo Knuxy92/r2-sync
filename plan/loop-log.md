@@ -401,6 +401,18 @@ Next: Round 18 dispatch — tuishell รับ paste + sanitize + เทสต�
 - UNVERIFIED: paste บน terminal จริง (Windows Terminal/iTerm2), ลำดับ PasteStart/End จาก ultraviolet, runtime Linux;
   เทอร์มินัลไม่รองรับ bracketed paste ข้อความจะมาทีละตัวเหมือนพิมพ์เอง (newline = enter) พฤติกรรมเดิมไม่ได้แก้
 Next: ผู้ใช้ลอง paste key ในฟอร์ม setup บน terminal จริงครั้งแรก; งานค้างเดิม Push Config จริงต้องตรวจ secret เองก่อน + approve แยก
+### Round 19 — ผู้ใช้ขอ Share Service (แผนร่างโดย main, รอ Approve)
+คำขอผู้ใช้: เพิ่ม Service แชร์ไฟล์ ตั้งเวลาหมดอายุแบบขั้นบันได 1h 3h 5h 1d 3d 7d; วิธีแชร์แบบ drag-drop โยนไฟล์เข้า terminal (interpreter ให้เป็น PATH) ถ้าเป็นโฟลเดอร์ให้แชร์ทั้งโฟลเดอร์แต่ตัดชื่อพิเศษ (.env, dist, node_modules, ไฟล์ไม่จำเป็น/เกี่ยวกับความปลอดภัย) ตั้งเปิด-ปิดรายกฎใน .yaml ได้ ค่าเริ่มต้นคือเปิด (ตัด) ทั้งหมด
+แผนฉบับเต็มอยู่ที่ plan/02-next-plan.md Step 11 — แกน: presigned URL ผ่าน seam Presigner ใหม่ใต้ Share/<id>/, โฟลเดอร์ zip ก้อนเดียวก่อนอัป, กฎ exclude ใน config.yaml ส่วน share.exclude, drop path แยก parse จาก PasteMsg ดิบ
+Next: รอผู้ใช้ตรวจแผนและเคาะคำถามค้าง 5 ข้อใน Step 11 (zip vs รายไฟล์, default เวลา, ล็อก .env/.pem ห้ามปิด, ช่องเปิด share, object ค้างหลังหมดอายุ) แล้วค่อย dispatch Round 19a
+### Round 19 อนุมัติแผน Share (ผู้ใช้สั่ง "เอาตามนั้น" + แตก subagent + plan Git ก่อนเริ่ม)
+- คำตอบ 5 ข้อค้างถือเป็นค่าเริ่มต้นตามแผนทุกข้อ: โฟลเดอร์ zip ก้อนเดียว, default เวลา 1d, .env/.pem/.key ล็อกตัดห้ามปิด,
+  เปิด share ด้วย drag-drop/paste เป็นหลัก, object หลังหมดอายุค้างใน bucket ก่อน (ไม่มี auto-cleanup รอบแรก)
+- แตกงานแบบ fan-out 4 subagent 3 phase: Phase 1 ขนาน 2 ตัว (19a remote Presigner/Deleter seam | 19c config.yaml share.exclude policy)
+  -> main ตรวจ+commit แต่ละก้อน -> Phase 2 ตัวเดียว (19b internal/share) -> Phase 3 ตัวเดียว (Round 20 tuishell+backend)
+- แผน Git (git-checkpoint): commit งานแผนปัจจุบันก่อนเริ่มงานโค้ดก้อนแรก; หลัง main verify แต่ละรอบให้ commit ทันทีแยกตามก้อน
+  (feat(remote) seams / feat(config) share policy / feat(share) service / feat(tui) share flow / docs(plan) log+usage) ห้ามรวมข้ามก้อนใหญ่
+Next: Phase 1 dispatch — 19a (remote seams) + 19c (share policy ใน config.yaml) ขนานกัน
 
 
 
