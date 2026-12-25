@@ -19,6 +19,8 @@ type fakeBackend struct {
 	planCalls   int
 	pushPaths   []string
 	pullPaths   []string
+	pushCalls   int
+	pullCalls   int
 	block       bool
 	started     chan struct{}
 	startOnce   sync.Once
@@ -103,6 +105,7 @@ func (f *fakeBackend) planCount() int {
 func (f *fakeBackend) Push(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error) {
 	f.mu.Lock()
 	f.pushPaths = append([]string(nil), paths...)
+	f.pushCalls++
 	f.mu.Unlock()
 	if f.block {
 		f.startOnce.Do(func() { close(f.started) })
@@ -123,6 +126,7 @@ func (f *fakeBackend) Push(ctx context.Context, rootIndex int, paths []string, o
 func (f *fakeBackend) Pull(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error) {
 	f.mu.Lock()
 	f.pullPaths = append([]string(nil), paths...)
+	f.pullCalls++
 	f.mu.Unlock()
 	for i, p := range paths {
 		if err := ctx.Err(); err != nil {

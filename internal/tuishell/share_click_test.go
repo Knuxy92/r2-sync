@@ -56,15 +56,19 @@ func TestShareResultClickLinkLineCopies(t *testing.T) {
 	m := driveToShareResultForTest(t, f)
 	url := m.shareResult.URL
 	row := linkRowForTest(t, m)
-	if _, linkRow := m.shareResultLines(); linkRow != row {
+	_, linkRow, colStart, colEnd := m.shareResultLines()
+	if linkRow != row {
 		t.Fatalf("shareResultLines Link row = %d, view Link row = %d", linkRow, row)
+	}
+	if colStart < 0 || colEnd <= colStart {
+		t.Fatalf("shareResultLines Link cols = [%d,%d), want a non-empty basename range", colStart, colEnd)
 	}
 	plain := stripANSIForTest(viewOf(m))
 	if !strings.Contains(plain, "(Ctrl+Click to open)") {
 		t.Fatalf("result view missing Ctrl+Click hint before click:\n%s", plain)
 	}
-	// The whole row counts, not just the hyperlink text.
-	m, cmd := clickForTest(t, m, tea.MouseClickMsg{X: 70, Y: row, Button: tea.MouseLeft})
+	// Only a click inside the visible basename hyperlink range copies.
+	m, cmd := clickForTest(t, m, tea.MouseClickMsg{X: colStart, Y: row, Button: tea.MouseLeft})
 	if !m.shareCopied {
 		t.Fatal("shareCopied = false after left click on Link line, want true")
 	}
@@ -194,7 +198,8 @@ func TestShareResultClickNarrowWidth(t *testing.T) {
 		t.Fatalf("narrow result MouseMode = %v, want %v", got, tea.MouseModeCellMotion)
 	}
 	row := linkRowForTest(t, m)
-	m, cmd := clickForTest(t, m, tea.MouseClickMsg{X: 0, Y: row, Button: tea.MouseLeft})
+	_, _, colStart, _ := m.shareResultLines()
+	m, cmd := clickForTest(t, m, tea.MouseClickMsg{X: colStart, Y: row, Button: tea.MouseLeft})
 	if !m.shareCopied {
 		t.Fatal("shareCopied = false after click at width 24, want true")
 	}

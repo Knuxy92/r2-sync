@@ -117,13 +117,6 @@ const (
 	modeShareResult
 )
 
-// Aliases matching the share screen names in the plan.
-const (
-	shareConfirmMode  = modeShareConfirm
-	shareProgressMode = modeShareProgress
-	shareResultMode   = modeShareResult
-)
-
 type shareExpiryOption struct {
 	label string
 	dur   time.Duration
@@ -151,13 +144,6 @@ const (
 	actionPush actionKind = iota
 	actionPull
 )
-
-func (a actionKind) verb() string {
-	if a == actionPull {
-		return "Pull"
-	}
-	return "Push"
-}
 
 func (a actionKind) verbLower() string {
 	if a == actionPull {
@@ -262,14 +248,18 @@ type rootState struct {
 }
 
 type listRoot struct {
-	name     string
-	prefix   string
-	tops     []*node
-	state    rootState
-	selected map[string]bool
-	loaded   bool
-	loading  bool
-	loadSeq  int
+	name   string
+	prefix string
+	// backendIdx is the backend root index for Plan/Push/Pull calls.
+	// The shell index (position in Model.roots) may differ after nil
+	// roots are squeezed out in applyHome, so never conflate the two.
+	backendIdx int
+	tops       []*node
+	state      rootState
+	selected   map[string]bool
+	loaded     bool
+	loading    bool
+	loadSeq    int
 }
 
 type Model struct {
@@ -279,15 +269,16 @@ type Model struct {
 	width   int
 	height  int
 
-	entries         []HomeEntry
-	homeCursor      int
-	homeLoaded      bool
-	homeConn        bool
-	homeUserName    string
-	homeLastSync    time.Time
-	homeSetupNeeded bool
-	homeMissing     []string
-	homeNotice      string
+	entries           []HomeEntry
+	homeCursor        int
+	homeLoaded        bool
+	homeConn          bool
+	homeUserName      string
+	homeLastSync      time.Time
+	homeSetupNeeded   bool
+	homeMissing       []string
+	homeNotice        string
+	homeConfigWarning string
 
 	mode       screenMode
 	action     actionKind
@@ -382,13 +373,15 @@ func (m Model) isMock() bool {
 }
 
 func (m Model) root() *listRoot {
-	if len(m.roots) == 0 {
-		return nil
+	if m.rootIdx >= 0 && m.rootIdx < len(m.roots) && m.roots[m.rootIdx] != nil {
+		return m.roots[m.rootIdx]
 	}
-	if m.rootIdx < 0 || m.rootIdx >= len(m.roots) {
-		return m.roots[0]
+	for _, r := range m.roots {
+		if r != nil {
+			return r
+		}
 	}
-	return m.roots[m.rootIdx]
+	return nil
 }
 
 func newListRoot(title string) *listRoot {
@@ -405,12 +398,16 @@ func (m *Model) forcePlanCmd(idx int) tea.Cmd {
 		return nil
 	}
 	r := m.roots[idx]
+	if r == nil {
+		return nil
+	}
 	r.loading = true
 	r.loadSeq++
 	seq := r.loadSeq
+	backendIdx := r.backendIdx
 	b := m.backend
 	return func() tea.Msg {
-		entries, err := b.Plan(context.Background(), idx)
+		entries, err := b.Plan(context.Background(), backendIdx)
 		return planLoadedMsg{rootIdx: idx, seq: seq, entries: entries, err: err}
 	}
 }
@@ -420,6 +417,9 @@ func (m *Model) ensurePlanCmd(idx int) tea.Cmd {
 		return nil
 	}
 	r := m.roots[idx]
+	if r == nil {
+		return nil
+	}
 	if r.loaded || r.loading {
 		return nil
 	}
@@ -474,9 +474,13 @@ func buildTree(entries []EntryDTO) []*node {
 	}
 	for _, e := range entries {
 		parts := strings.Split(e.RelPath, "/")
+		st := e.Status
+		if st < statusLocalOnly || st > statusSynced {
+			st = statusSynced
+		}
 		f := &node{
 			name:          parts[len(parts)-1],
-			status:        e.Status,
+			status:        st,
 			localSize:     e.LocalSize,
 			remoteSize:    e.RemoteSize,
 			localHash:     e.LocalHash,
@@ -495,28 +499,51 @@ func buildTree(entries []EntryDTO) []*node {
 }
 
 func (m *Model) applyHome(data HomeData) {
-	m.entries = data.Entries
 	m.homeLoaded = true
 	m.homeConn = data.Connected
 	m.homeUserName = data.UserName
 	m.homeLastSync = data.LastSync
 	m.homeSetupNeeded = data.SetupNeeded
 	m.homeMissing = append([]string(nil), data.Missing...)
-	maxIdx := -1
-	for _, e := range data.Entries {
-		if e.RootIndex > maxIdx {
-			maxIdx = e.RootIndex
+	m.homeConfigWarning = data.ConfigWarning
+	// Rebuild roots as a nil-free slice in enabled-entry order. Each
+	// enabled entry's RootIndex is remapped to its shell position in
+	// this slice; the original backend index is kept on the root
+	// (backendIdx) for Plan/Push/Pull calls, so gaps in backend
+	// indices can never leave nil elements or misroute a root.
+	entries := append([]HomeEntry(nil), data.Entries...)
+	var filtered []*listRoot
+	used := make(map[*listRoot]bool)
+	for i := range entries {
+		if entries[i].RootIndex < 0 {
+			continue
 		}
-	}
-	if maxIdx >= 0 {
-		for len(m.roots) <= maxIdx {
-			m.roots = append(m.roots, nil)
-		}
-		for _, e := range data.Entries {
-			if e.RootIndex >= 0 && m.roots[e.RootIndex] == nil {
-				m.roots[e.RootIndex] = newListRoot(e.Title)
+		backendIdx := entries[i].RootIndex
+		var found *listRoot
+		for _, r := range m.roots {
+			if r != nil && r.backendIdx == backendIdx && !used[r] {
+				found = r
+				break
 			}
 		}
+		if found == nil {
+			found = newListRoot(entries[i].Title)
+			found.backendIdx = backendIdx
+		} else {
+			found.name = strings.ToLower(entries[i].Title)
+			found.prefix = entries[i].Title + "/"
+		}
+		used[found] = true
+		entries[i].RootIndex = len(filtered)
+		filtered = append(filtered, found)
+	}
+	m.entries = entries
+	m.roots = filtered
+	if m.rootIdx >= len(m.roots) {
+		m.rootIdx = len(m.roots) - 1
+	}
+	if m.rootIdx < 0 {
+		m.rootIdx = 0
 	}
 	if m.homeCursor >= len(m.entries) {
 		m.homeCursor = len(m.entries) - 1
@@ -531,6 +558,9 @@ func (m *Model) applyPlan(msg planLoadedMsg) {
 		return
 	}
 	r := m.roots[msg.rootIdx]
+	if r == nil {
+		return
+	}
 	if msg.seq != r.loadSeq {
 		return
 	}
@@ -620,7 +650,9 @@ func descendantFiles(n *node) []*node {
 func aggregate(n *node) (files []*node, counts [4]int, localSum, remoteSum, effSum int64) {
 	files = descendantFiles(n)
 	for _, f := range files {
-		counts[f.status]++
+		if f.status >= statusLocalOnly && f.status <= statusSynced {
+			counts[f.status]++
+		}
 		localSum += f.localSize
 		remoteSum += f.remoteSize
 		effSum += f.effectiveSize()
@@ -663,7 +695,11 @@ func (m Model) checkboxOf(n *node) string {
 }
 
 func (m Model) fileVisible(n *node) bool {
-	st := m.root().state
+	root := m.root()
+	if root == nil || n == nil {
+		return false
+	}
+	st := root.state
 	if !st.filter.matches(n.status) {
 		return false
 	}
@@ -687,6 +723,9 @@ func (m Model) visibleNodes() []*node {
 		return nil
 	}
 	root := m.root()
+	if root == nil {
+		return nil
+	}
 	var out []*node
 	var walk func(n *node)
 	walk = func(n *node) {
@@ -717,7 +756,11 @@ func (m Model) currentNode() (*node, bool) {
 	if len(vis) == 0 {
 		return nil, false
 	}
-	st := m.root().state
+	root := m.root()
+	if root == nil {
+		return nil, false
+	}
+	st := root.state
 	if st.cursor < 0 || st.cursor >= len(vis) {
 		return nil, false
 	}
@@ -729,6 +772,9 @@ func (m Model) selectedFiles() []*node {
 		return nil
 	}
 	root := m.root()
+	if root == nil {
+		return nil
+	}
 	var out []*node
 	for _, f := range allFilesOf(root.tops) {
 		if root.selected[f.path] {
@@ -768,11 +814,12 @@ func (m Model) visibleHeight() int {
 }
 
 func (m Model) adjustWindow() {
-	if len(m.roots) == 0 {
+	root := m.root()
+	if root == nil {
 		return
 	}
 	vis := m.visibleNodes()
-	st := &m.root().state
+	st := &root.state
 	if len(vis) == 0 {
 		st.cursor = 0
 		st.offset = 0
@@ -804,7 +851,11 @@ func (m Model) adjustWindow() {
 }
 
 func (m Model) moveCursor(delta int) {
-	st := &m.root().state
+	root := m.root()
+	if root == nil {
+		return
+	}
+	st := &root.state
 	st.cursor += delta
 	m.adjustWindow()
 }
@@ -909,7 +960,11 @@ func (m Model) selectAllFiles() {
 }
 
 func (m Model) cycleFilter() {
-	st := &m.root().state
+	root := m.root()
+	if root == nil {
+		return
+	}
+	st := &root.state
 	st.filter = st.filter.next()
 	st.cursor = 0
 	st.offset = 0
@@ -1185,20 +1240,52 @@ func (m *Model) startOpCmd() tea.Cmd {
 	m.opCancel = cancel
 	m.progCh = ch
 	rootIdx := m.rootIdx
+	backendIdx := rootIdx
+	if r := m.root(); r != nil {
+		backendIdx = r.backendIdx
+	}
 	action := m.action
 	b := m.backend
+	// Same guard as startShareCmd: sync.Once runs the backend and
+	// closes ch exactly once even if this Cmd is reissued, and cb
+	// sends only under mu while not closed, so it can never send on
+	// a closed channel (no recover tricks).
+	done := make(chan struct{})
+	var mu sync.Mutex
+	closed := false
+	var once sync.Once
+	var doneMsg tea.Msg
 	opCmd := func() tea.Msg {
-		defer cancel()
-		defer close(ch)
-		var res OpResult
-		var err error
-		cb := func(d ProgressDTO) { ch <- d }
-		if action == actionPull {
-			res, err = b.Pull(ctx, rootIdx, paths, cb)
-		} else {
-			res, err = b.Push(ctx, rootIdx, paths, cb)
-		}
-		return opDoneMsg{seq: seq, rootIdx: rootIdx, action: action, result: res, err: err, cancelled: ctx.Err() != nil}
+		once.Do(func() {
+			defer cancel()
+			cb := func(d ProgressDTO) {
+				mu.Lock()
+				defer mu.Unlock()
+				if closed {
+					return
+				}
+				select {
+				case ch <- d:
+				case <-ctx.Done():
+				case <-done:
+				}
+			}
+			var res OpResult
+			var err error
+			if action == actionPull {
+				res, err = b.Pull(ctx, backendIdx, paths, cb)
+			} else {
+				res, err = b.Push(ctx, backendIdx, paths, cb)
+			}
+			cancelled := ctx.Err() != nil
+			close(done)
+			mu.Lock()
+			closed = true
+			mu.Unlock()
+			close(ch)
+			doneMsg = opDoneMsg{seq: seq, rootIdx: rootIdx, action: action, result: res, err: err, cancelled: cancelled}
+		})
+		return doneMsg
 	}
 	reader := makeReaderCmd(ch, seq)
 	m.opCmd = opCmd
@@ -1212,6 +1299,15 @@ func (m *Model) startOpCmd() tea.Cmd {
 func (m *Model) startShareCmd() tea.Cmd {
 	if m.backend == nil {
 		return nil
+	}
+	if len(shareExpiryLadder) == 0 {
+		return nil
+	}
+	if m.shareExpiryIdx < 0 || m.shareExpiryIdx >= len(shareExpiryLadder) {
+		m.shareExpiryIdx = shareDefaultExpiryIdx
+		if m.shareExpiryIdx >= len(shareExpiryLadder) {
+			m.shareExpiryIdx = 0
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan ShareProgressDTO, 1024)
@@ -1302,6 +1398,64 @@ func setupFieldError(f setupFieldState) string {
 	return ""
 }
 
+// isStrippedRune reports runes that must never reach the terminal as
+// visible text: C0/C1/DEL controls (ESC can forge key/escape sequences,
+// newline can forge whole lines) and bidi/format spoofers that can
+// disguise the rest of a filename or path.
+func isStrippedRune(r rune) bool {
+	switch {
+	case r < 0x20 || (r >= 0x7f && r <= 0x9f):
+		return true
+	case r >= 0x202a && r <= 0x202e:
+		return true
+	case r >= 0x2066 && r <= 0x2069:
+		return true
+	case r == 0xfeff:
+		return true
+	}
+	return false
+}
+
+// stripTerminalControl removes isStrippedRune runes for display only.
+// Callers keep the original string (e.g. node.path) for real work, so
+// stripping here can never make a displayed name point at a wrong file.
+func stripTerminalControl(s string) string {
+	if !strings.ContainsFunc(s, isStrippedRune) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if !isStrippedRune(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+const maxInputRunes = 64 * 1024
+
+// capRunes truncates s to at most max runes.
+func capRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	return string([]rune(s)[:max])
+}
+
+// appendCapped appends add to cur without letting the result exceed
+// maxInputRunes; excess input is silently dropped, never a panic.
+func appendCapped(cur, add string) string {
+	room := maxInputRunes - utf8.RuneCountInString(cur)
+	if room <= 0 {
+		return cur
+	}
+	return cur + capRunes(add, room)
+}
+
 // sanitizePaste strips everything that must not enter a single-line
 // field from pasted text: CR/LF (paste must never submit), other control
 // runes, and escape sequences. Ordinary spaces are kept; validation
@@ -1347,7 +1501,7 @@ func sanitizePaste(s string) string {
 			}
 			continue
 		}
-		if c == '\r' || c == '\n' || c < 0x20 || c == 0x7f {
+		if c == '\r' || c == '\n' || isStrippedRune(c) {
 			i++
 			continue
 		}
@@ -1386,6 +1540,7 @@ func parseDroppedPaths(content string) []string {
 // file paths and opens the share confirm screen. Every other mode
 // ignores the paste. Paste never moves focus or submits.
 func (m Model) updatePaste(content string) (tea.Model, tea.Cmd) {
+	content = capRunes(content, maxInputRunes)
 	if m.mode == modeSetup {
 		text := sanitizePaste(content)
 		if text == "" {
@@ -1397,7 +1552,7 @@ func (m Model) updatePaste(content string) (tea.Model, tea.Cmd) {
 		if m.setupFocus < 0 || m.setupFocus >= len(m.setupFields) {
 			m.setupFocus = 0
 		}
-		m.setupFields[m.setupFocus].value += text
+		m.setupFields[m.setupFocus].value = appendCapped(m.setupFields[m.setupFocus].value, text)
 		m.setupErr = ""
 		return m, nil
 	}
@@ -1410,7 +1565,7 @@ func (m Model) updatePaste(content string) (tea.Model, tea.Cmd) {
 		if root == nil {
 			return m, nil
 		}
-		root.state.search += text
+		root.state.search = appendCapped(root.state.search, text)
 		m.adjustWindow()
 		return m, nil
 	}
@@ -1528,7 +1683,7 @@ func (m Model) updateSetupKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if txt != "" {
-			m.setupFields[m.setupFocus].value += txt
+			m.setupFields[m.setupFocus].value = appendCapped(m.setupFields[m.setupFocus].value, txt)
 			m.setupErr = ""
 		}
 		return m, nil
@@ -1559,8 +1714,8 @@ func (m Model) updateMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	if m.shareRevoked || m.shareResult.URL == "" {
 		return m, nil
 	}
-	_, row := m.shareResultLines()
-	if row < 0 || int(msg.Y) != row {
+	_, row, colStart, colEnd := m.shareResultLines()
+	if row < 0 || int(msg.Y) != row || int(msg.X) < colStart || int(msg.X) >= colEnd {
 		return m, nil
 	}
 	return m.copyShareLink()
@@ -1672,7 +1827,12 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
 	if m.searching && m.mode == modeList {
-		st := &m.root().state
+		root := m.root()
+		if root == nil {
+			m.searching = false
+			return m, nil
+		}
+		st := &root.state
 		switch key {
 		case "ctrl+c":
 			return m, tea.Quit
@@ -1702,7 +1862,7 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				}
 			}
 			if txt != "" {
-				st.search += txt
+				st.search = appendCapped(st.search, txt)
 				m.adjustWindow()
 			}
 			return m, nil
@@ -1914,8 +2074,9 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "?":
 		m.help = true
 	case "esc":
-		st := &m.root().state
-		if st.search != "" {
+		root := m.root()
+		if root != nil && root.state.search != "" {
+			st := &root.state
 			st.search = ""
 			m.adjustWindow()
 		} else if m.showDiff {
@@ -1975,8 +2136,12 @@ func formatSize(b int64) string {
 }
 
 func (m Model) headerLine() string {
+	w0 := m.effectiveWidth()
 	root := m.root()
-	leftPlain := fmt.Sprintf("r2-sync   %s -> %s", root.name, root.prefix)
+	if root == nil {
+		return truncateRunes("r2-sync", w0)
+	}
+	leftPlain := fmt.Sprintf("r2-sync   %s -> %s", stripTerminalControl(root.name), stripTerminalControl(root.prefix))
 	rightPlain := "[tab] root"
 	w := m.effectiveWidth()
 	if runeLen(leftPlain)+1+runeLen(rightPlain) > w {
@@ -1988,8 +2153,14 @@ func (m Model) headerLine() string {
 
 func (m Model) summaryLine() string {
 	var counts [4]int
-	for _, f := range allFilesOf(m.root().tops) {
-		counts[f.status]++
+	var tops []*node
+	if root := m.root(); root != nil {
+		tops = root.tops
+	}
+	for _, f := range allFilesOf(tops) {
+		if f != nil && f.status >= statusLocalOnly && f.status <= statusSynced {
+			counts[f.status]++
+		}
 	}
 	plain := fmt.Sprintf("+ local %d    ~ differs %d    - remote %d    = synced %d",
 		counts[statusLocalOnly], counts[statusDiffers], counts[statusRemoteOnly], counts[statusSynced])
@@ -2010,17 +2181,25 @@ func (m Model) separatorLine() string {
 }
 
 func (m Model) rowLine(globalIdx int, n *node) string {
+	if n == nil {
+		return ""
+	}
 	w := m.effectiveWidth()
+	root := m.root()
+	cursor := -1
+	if root != nil {
+		cursor = root.state.cursor
+	}
 	prefix := "  "
-	if globalIdx == m.root().state.cursor {
+	if globalIdx == cursor {
 		prefix = " >"
 	}
 	indent := strings.Repeat("  ", n.depth)
 	foldIcon := "  "
-	nameDisp := n.name
+	nameDisp := stripTerminalControl(n.name)
 	var rightPlain, rightStyled, symStr string
 	if n.isDir {
-		nameDisp = n.name + "/"
+		nameDisp = stripTerminalControl(n.name) + "/"
 		if n.folded {
 			foldIcon = "▸ "
 		} else {
@@ -2032,13 +2211,16 @@ func (m Model) rowLine(globalIdx int, n *node) string {
 		rightPlain = fmt.Sprintf("%s %d · %s", ms.symbol(), len(files), formatSize(effSum))
 		rightStyled = ms.style().Render(ms.symbol()) + fmt.Sprintf(" %d · %s", len(files), formatSize(effSum))
 	} else {
+		if n.remoteMissing {
+			nameDisp += " MISSING-OBJ"
+		}
 		symStr = n.status.symbol() + " "
 		rightPlain = formatSize(n.effectiveSize())
 		rightStyled = styleGray.Render(rightPlain)
 	}
 	checkbox := m.checkboxOf(n)
 	nameStyled := nameDisp
-	if globalIdx == m.root().state.cursor {
+	if globalIdx == cursor {
 		nameStyled = styleBold.Render(nameDisp)
 	}
 	var b strings.Builder
@@ -2070,7 +2252,7 @@ func hashOrDash(s string) string {
 	if s == "" {
 		return "-"
 	}
-	return s
+	return stripTerminalControl(s)
 }
 
 func sizeOrDash(b int64) string {
@@ -2090,7 +2272,7 @@ func (m Model) diffLines() []string {
 		pushN := counts[statusLocalOnly] + counts[statusDiffers]
 		pullN := counts[statusRemoteOnly] + counts[statusDiffers]
 		return []string{
-			fmt.Sprintf("diff: %s/  (folder)", n.path),
+			fmt.Sprintf("diff: %s/  (folder)", stripTerminalControl(n.path)),
 			fmt.Sprintf("  files %d   + %d  ~ %d  - %d  = %d", len(files), counts[statusLocalOnly], counts[statusDiffers], counts[statusRemoteOnly], counts[statusSynced]),
 			fmt.Sprintf("  local : %s   remote: %s", formatSize(localSum), formatSize(remoteSum)),
 			fmt.Sprintf("  push: %d file(s)   pull: %d file(s)", pushN, pullN),
@@ -2107,8 +2289,12 @@ func (m Model) diffLines() []string {
 	case statusDiffers:
 		act = "  push: overwrite remote   pull: overwrite local"
 	}
+	diffTitle := fmt.Sprintf("diff: %s  %s", stripTerminalControl(n.path), n.status.coloredSymbol()+" "+n.status.label())
+	if n.remoteMissing {
+		diffTitle += " MISSING-OBJ"
+	}
 	return []string{
-		fmt.Sprintf("diff: %s  %s", n.path, n.status.coloredSymbol()+" "+n.status.label()),
+		diffTitle,
 		fmt.Sprintf("  local : %s  %s", sizeOrDash(n.localSize), hashOrDash(n.localHash)),
 		fmt.Sprintf("  remote: %s  %s", sizeOrDash(n.remoteSize), hashOrDash(n.remoteHash)),
 		act,
@@ -2117,7 +2303,10 @@ func (m Model) diffLines() []string {
 
 func (m Model) statusLine(visLen int) string {
 	root := m.root()
-	st := root.state
+	var st rootState
+	if root != nil {
+		st = root.state
+	}
 	sel := m.selectedFiles()
 	var selSize int64
 	for _, f := range sel {
@@ -2125,13 +2314,13 @@ func (m Model) statusLine(visLen int) string {
 	}
 	left := fmt.Sprintf("%d selected (%s)  filter:%s", len(sel), formatSize(selSize), st.filter.label())
 	if st.search != "" {
-		left += fmt.Sprintf("  /%s", st.search)
+		left += fmt.Sprintf("  /%s", stripTerminalControl(st.search))
 	}
 	if m.searching {
 		left += " (searching)"
 	}
 	if m.statusMsg != "" {
-		left += "  " + m.statusMsg
+		left += "  " + stripTerminalControl(m.statusMsg)
 	}
 	pos := 0
 	if visLen > 0 {
@@ -2162,7 +2351,10 @@ func (m Model) listRender() string {
 		lines = append(lines, "  (no files match)")
 	} else {
 		vh := m.visibleHeight()
-		start := m.root().state.offset
+		start := 0
+		if root := m.root(); root != nil {
+			start = root.state.offset
+		}
 		if start < 0 {
 			start = 0
 		}
@@ -2209,9 +2401,12 @@ func (m Model) modalCounts() (newN int, newSize int64, overN int, overSize int64
 
 func (m Model) modalRender() string {
 	w := m.effectiveWidth()
-	root := m.root()
+	prefix := ""
+	if root := m.root(); root != nil {
+		prefix = stripTerminalControl(root.prefix)
+	}
 	newN, newSize, overN, overSize := m.modalCounts()
-	title := fmt.Sprintf("%s %s", m.action.titlePhrase(), root.prefix)
+	title := fmt.Sprintf("%s %s", m.action.titlePhrase(), prefix)
 	bodyNew := fmt.Sprintf("  %d new (%s)", newN, formatSize(newSize))
 	bodyOver := fmt.Sprintf("  %d overwrite (%s)", overN, formatSize(overSize))
 	bodyDel := "  0 delete"
@@ -2288,7 +2483,7 @@ func (m Model) progressRender() string {
 		m.headerLine(),
 		"",
 		fmt.Sprintf("%s  [%s]  %d/%d   %s", m.prog.action.progressVerb(), bar, processed, m.prog.total, failedText),
-		truncateRunes("  "+current, w),
+		truncateRunes("  "+stripTerminalControl(current), w),
 		"",
 		"[esc] stop",
 	}
@@ -2300,7 +2495,7 @@ func (m Model) resultRender() string {
 	return strings.Join([]string{
 		m.headerLine(),
 		"",
-		truncateRunes(m.resultText, w),
+		truncateRunes(stripTerminalControl(m.resultText), w),
 		"",
 		"any other key: back to list   q: quit",
 	}, "\n")
@@ -2346,7 +2541,8 @@ func (m Model) homeEntryLine(idx int, e HomeEntry, titleCol int, w int) string {
 	if idx == m.homeCursor {
 		prefix = "> "
 	}
-	path := e.DisplayPath
+	title := stripTerminalControl(e.Title)
+	path := stripTerminalControl(e.DisplayPath)
 	if strings.TrimSpace(path) == "" {
 		path = "(no path set)"
 	}
@@ -2355,11 +2551,11 @@ func (m Model) homeEntryLine(idx int, e HomeEntry, titleCol int, w int) string {
 	if disabled {
 		suffix = " (unavailable)"
 	}
-	pad := titleCol - runeLen(e.Title)
+	pad := titleCol - runeLen(title)
 	if pad < 0 {
 		pad = 0
 	}
-	titlePadded := e.Title + strings.Repeat(" ", pad)
+	titlePadded := title + strings.Repeat(" ", pad)
 	plain := prefix + titlePadded + path + suffix
 	if runeLen(plain) > w {
 		return truncateRunes(plain, w)
@@ -2433,7 +2629,7 @@ func (m Model) lastSyncText() string {
 func (m Model) homeRender() string {
 	w := m.effectiveWidth()
 	lines := m.homeHeaderLines(w)
-	welcome := fmt.Sprintf("Welcome back, %s. %s", m.homeUserName, m.lastSyncText())
+	welcome := fmt.Sprintf("Welcome back, %s. %s", stripTerminalControl(m.homeUserName), m.lastSyncText())
 	lines = append(lines, truncateRunes(welcome, w))
 	if m.homeSetupNeeded {
 		plain := "▲ R2 not configured"
@@ -2441,6 +2637,7 @@ func (m Model) homeRender() string {
 			plain += " — missing: " + strings.Join(m.homeMissing, ", ")
 		}
 		plain += " — press s to set up"
+		plain = stripTerminalControl(plain)
 		if runeLen(plain) > w {
 			lines = append(lines, truncateRunes(plain, w))
 		} else {
@@ -2454,17 +2651,26 @@ func (m Model) homeRender() string {
 			lines = append(lines, styleYellow.Render(plain))
 		}
 	}
-	if m.homeNotice != "" {
-		if runeLen(m.homeNotice) > w {
-			lines = append(lines, truncateRunes(m.homeNotice, w))
+	if m.homeConfigWarning != "" {
+		plain := "▲ " + stripTerminalControl(m.homeConfigWarning)
+		if runeLen(plain) > w {
+			lines = append(lines, truncateRunes(plain, w))
 		} else {
-			lines = append(lines, styleGreen.Render(m.homeNotice))
+			lines = append(lines, styleYellow.Render(plain))
+		}
+	}
+	if m.homeNotice != "" {
+		notice := stripTerminalControl(m.homeNotice)
+		if runeLen(notice) > w {
+			lines = append(lines, truncateRunes(notice, w))
+		} else {
+			lines = append(lines, styleGreen.Render(notice))
 		}
 	}
 	lines = append(lines, "")
 	titleCol := 0
 	for _, e := range m.entries {
-		if n := runeLen(e.Title); n > titleCol {
+		if n := runeLen(stripTerminalControl(e.Title)); n > titleCol {
 			titleCol = n
 		}
 	}
@@ -2485,7 +2691,7 @@ func (m Model) homeRender() string {
 		if text == "" {
 			continue
 		}
-		plain := "▲ " + e.Title + ": " + text
+		plain := stripTerminalControl("▲ " + e.Title + ": " + text)
 		if runeLen(plain) > w {
 			plain = truncateRunes(plain, w)
 			warnLines = append(warnLines, plain)
@@ -2498,7 +2704,7 @@ func (m Model) homeRender() string {
 		lines = append(lines, warnLines...)
 	}
 	if m.statusMsg != "" {
-		lines = append(lines, truncateRunes(m.statusMsg, w))
+		lines = append(lines, truncateRunes(stripTerminalControl(m.statusMsg), w))
 	}
 	lines = append(lines, "")
 	lines = append(lines, styleDropHint.Render(truncateRunes("  Drag Drop Here To Share File / Folder", w)))
@@ -2528,13 +2734,19 @@ func (m Model) setupRender() string {
 		if i == m.setupFocus {
 			marker = "> "
 		}
-		label := f.label
+		label := stripTerminalControl(f.label)
 		if label == "" {
-			label = f.key
+			label = stripTerminalControl(f.key)
 		}
 		value := f.value
 		if f.masked {
-			value = strings.Repeat("•", runeLen(value))
+			// Fixed-length mask: never reveal the real secret length.
+			value = ""
+			if f.value != "" {
+				value = strings.Repeat("•", 12)
+			}
+		} else {
+			value = stripTerminalControl(value)
 		}
 		if i == m.setupFocus {
 			value += "_"
@@ -2560,7 +2772,7 @@ func (m Model) setupRender() string {
 	}
 	if m.setupErr != "" {
 		lines = append(lines, "")
-		lines = append(lines, styleRed.Render(truncateRunes(m.setupErr, w)))
+		lines = append(lines, styleRed.Render(truncateRunes(stripTerminalControl(m.setupErr), w)))
 	}
 	lines = append(lines, m.separatorLine())
 	lines = append(lines, truncateRunes("tab/up/down choose  enter save  esc cancel  ctrl+c quit", w))
@@ -2580,7 +2792,7 @@ func (m Model) shareConfirmRender() string {
 		styleBold.Render("r2-sync"),
 		"",
 		styleBold.Render("Share file"),
-		truncateRunes("  "+m.sharePath, w),
+		truncateRunes("  "+stripTerminalControl(m.sharePath), w),
 	}
 	if m.shareExtraCount > 0 {
 		lines = append(lines, truncateRunes(fmt.Sprintf("  (+%d more path(s) ignored — only the first will be shared)", m.shareExtraCount), w))
@@ -2597,7 +2809,7 @@ func (m Model) shareConfirmRender() string {
 	lines = append(lines, truncateRunes(strings.Join(segs, " "), w))
 	lines = append(lines, truncateRunes("Files excluded by your share policy will be skipped and listed afterwards.", w))
 	if m.shareErr != "" {
-		lines = append(lines, styleRed.Render(truncateRunes(m.shareErr, w)))
+		lines = append(lines, styleRed.Render(truncateRunes(stripTerminalControl(m.shareErr), w)))
 	}
 	lines = append(lines, m.separatorLine())
 	lines = append(lines, truncateRunes("tab/↑↓ choose  1-6 jump  enter share  esc cancel", w))
@@ -2606,9 +2818,9 @@ func (m Model) shareConfirmRender() string {
 
 func (m Model) shareProgressRender() string {
 	w := m.effectiveWidth()
-	base := filepath.Base(m.sharePath)
+	base := stripTerminalControl(filepath.Base(m.sharePath))
 	if base == "" || base == "." || base == "/" {
-		base = m.sharePath
+		base = stripTerminalControl(m.sharePath)
 	}
 	filled := 0
 	if m.shareTotal > 0 {
@@ -2628,7 +2840,7 @@ func (m Model) shareProgressRender() string {
 		truncateRunes(fmt.Sprintf("  [%s]  %d/%d", bar, m.shareDone, m.shareTotal), w),
 	}
 	if m.shareRelPath != "" {
-		lines = append(lines, truncateRunes("  "+m.shareRelPath, w))
+		lines = append(lines, truncateRunes("  "+stripTerminalControl(m.shareRelPath), w))
 	}
 	lines = append(lines, m.separatorLine())
 	lines = append(lines, truncateRunes("esc cancel", w))
@@ -2649,7 +2861,7 @@ func (m Model) shareLinkBase() string {
 	if base == "" || base == "." || base == "/" {
 		base = "link"
 	}
-	return base
+	return stripTerminalControl(base)
 }
 
 // shareLinkLine renders the result link without printing the full URL: the
@@ -2660,7 +2872,9 @@ func (m Model) shareLinkBase() string {
 // The visible text is truncated to the terminal width
 // with the ANSI-aware ansi.Truncate before any escape sequences are added,
 // so a narrow terminal can never cut an escape sequence in half.
-func (m Model) shareLinkLine(w int) string {
+// shareLinkLine also returns the visible column range [colStart, colEnd)
+// of the basename hyperlink text, for mouse hit-testing.
+func (m Model) shareLinkLine(w int) (string, int, int) {
 	prefix := "Link: "
 	suffix := " (Ctrl+Click to open)"
 	if m.shareCopied {
@@ -2678,21 +2892,25 @@ func (m Model) shareLinkLine(w int) string {
 		avail = 1
 	}
 	disp := ansi.Truncate(m.shareLinkBase(), avail, "…")
+	colStart := ansi.StringWidth(prefix)
+	colEnd := colStart + ansi.StringWidth(disp)
 	if m.shareRevoked {
-		return styleGray.Render(ansi.Truncate(prefix+disp+suffix, w, "…"))
+		return styleGray.Render(ansi.Truncate(prefix+disp+suffix, w, "…")), colStart, colEnd
 	}
 	if m.shareResult.URL == "" {
-		return ansi.Truncate(prefix+disp+suffix, w, "…")
+		return ansi.Truncate(prefix+disp+suffix, w, "…"), colStart, colEnd
 	}
 	linkStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6")).Hyperlink(m.shareResult.URL)
-	return prefix + linkStyle.Render(disp) + suffix
+	return prefix + linkStyle.Render(disp) + suffix, colStart, colEnd
 }
 
 // shareResultLines builds the result screen lines and reports the index
-// of the Link line (-1 when there is none, e.g. the share-failed screen).
-// Rendering and mouse hit-testing share this so the click row can never
-// drift from what is on screen.
-func (m Model) shareResultLines() ([]string, int) {
+// of the Link line (-1 when there is none, e.g. the share-failed screen)
+// plus the visible column range [colStart, colEnd) of the basename
+// hyperlink on that line.
+// Rendering and mouse hit-testing share this so the click row/columns
+// can never drift from what is on screen.
+func (m Model) shareResultLines() ([]string, int, int, int) {
 	w := m.effectiveWidth()
 	lines := []string{
 		styleBold.Render("r2-sync"),
@@ -2700,17 +2918,18 @@ func (m Model) shareResultLines() ([]string, int) {
 	}
 	if m.shareErr != "" && m.shareResult.URL == "" {
 		lines = append(lines, styleBold.Render("Share failed"))
-		lines = append(lines, styleRed.Render(truncateRunes(m.shareErr, w)))
+		lines = append(lines, styleRed.Render(truncateRunes(stripTerminalControl(m.shareErr), w)))
 		lines = append(lines, m.separatorLine())
 		lines = append(lines, truncateRunes("esc back", w))
-		return lines, -1
+		return lines, -1, 0, 0
 	}
 	lines = append(lines, styleBold.Render("Link ready"))
 	linkRow := len(lines)
-	lines = append(lines, m.shareLinkLine(w))
+	linkLine, colStart, colEnd := m.shareLinkLine(w)
+	lines = append(lines, linkLine)
 	lines = append(lines, truncateRunes(fmt.Sprintf("Expires: %s (%s)", m.shareResult.ExpiresAt.Format(time.RFC3339), m.shareExpiryLabel()), w))
 	if m.shareResult.Key != "" {
-		lines = append(lines, styleGray.Render(truncateRunes("Key: "+m.shareResult.Key, w)))
+		lines = append(lines, styleGray.Render(truncateRunes("Key: "+stripTerminalControl(m.shareResult.Key), w)))
 	}
 	lines = append(lines, truncateRunes(fmt.Sprintf("Files: %d  Size: %s", m.shareResult.Files, formatSize(m.shareResult.Bytes)), w))
 	if len(m.shareResult.Skipped) > 0 {
@@ -2720,14 +2939,14 @@ func (m Model) shareResultLines() ([]string, int) {
 			lines = append(lines, func() []string {
 				out := make([]string, 0, 9)
 				for _, s := range shown[:8] {
-					out = append(out, truncateRunes("  "+s, w))
+					out = append(out, truncateRunes("  "+stripTerminalControl(s), w))
 				}
 				out = append(out, truncateRunes(fmt.Sprintf("… and %d more", len(shown)-8), w))
 				return out
 			}()...)
 		} else {
 			for _, s := range shown {
-				lines = append(lines, truncateRunes("  "+s, w))
+				lines = append(lines, truncateRunes("  "+stripTerminalControl(s), w))
 			}
 		}
 	}
@@ -2743,18 +2962,18 @@ func (m Model) shareResultLines() ([]string, int) {
 		lines = append(lines, truncateRunes("Revoking...", w))
 	}
 	if m.shareErr != "" {
-		lines = append(lines, styleRed.Render(truncateRunes(m.shareErr, w)))
+		lines = append(lines, styleRed.Render(truncateRunes(stripTerminalControl(m.shareErr), w)))
 	}
 	if m.shareCopied {
 		lines = append(lines, styleGreen.Render(truncateRunes("Link copied", w)))
 	}
 	lines = append(lines, m.separatorLine())
 	lines = append(lines, truncateRunes("c copy link  d revoke link  esc back", w))
-	return lines, linkRow
+	return lines, linkRow, colStart, colEnd
 }
 
 func (m Model) shareResultRender() string {
-	lines, _ := m.shareResultLines()
+	lines, _, _, _ := m.shareResultLines()
 	return strings.Join(lines, "\n")
 }
 

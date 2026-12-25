@@ -118,8 +118,8 @@ func TestSetupFormTypesMaskedSecretWithQJKAndBackspace(t *testing.T) {
 	if strings.Contains(view, sentinel) {
 		t.Fatalf("setup view leaks typed secret:\n%s", view)
 	}
-	if !strings.Contains(view, strings.Repeat("•", len([]rune(sentinel)))) {
-		t.Fatalf("setup view missing bullet mask:\n%s", view)
+	if !strings.Contains(view, strings.Repeat("•", 12)) {
+		t.Fatalf("setup view missing fixed 12-bullet mask:\n%s", view)
 	}
 	m, _ = press(t, m, "down")
 	if m.setupFocus != 2 {

@@ -40,6 +40,9 @@ type HomeData struct {
 	Entries     []HomeEntry
 	SetupNeeded bool
 	Missing     []string
+	// ConfigWarning is a short, already-sanitized message shown on Home
+	// when config.yaml could not be loaded and defaults are in use.
+	ConfigWarning string
 }
 
 // SetupField is one field of the first-run R2 setup form. Masked fields

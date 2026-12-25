@@ -134,8 +134,11 @@ func TestSetupPasteSecretStaysMaskedInView(t *testing.T) {
 	if strings.Contains(view, sentinel) {
 		t.Fatalf("setup view leaks pasted secret:\n%s", view)
 	}
-	if !strings.Contains(view, strings.Repeat("•", len([]rune(sentinel)))) {
-		t.Fatalf("setup view missing bullet mask for pasted secret:\n%s", view)
+	if !strings.Contains(view, strings.Repeat("•", 12)) {
+		t.Fatalf("setup view missing fixed 12-bullet mask for pasted secret:\n%s", view)
+	}
+	if strings.Contains(view, strings.Repeat("•", len([]rune(sentinel)))) {
+		t.Fatalf("setup view mask leaks the real secret length:\n%s", view)
 	}
 }
 

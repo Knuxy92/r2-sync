@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -15,6 +14,7 @@ import (
 	"r2-sync/internal/customcfg"
 	"r2-sync/internal/localtree"
 	"r2-sync/internal/remote"
+	"r2-sync/internal/sanitize"
 	"r2-sync/internal/share"
 	"r2-sync/internal/syncengine"
 	"r2-sync/internal/tuishell"
@@ -24,28 +24,30 @@ import (
 // shell's DTO seam. Errors returned to the shell are sanitized so no
 // credential, endpoint, bucket, account, or signed-URL material leaks.
 type backend struct {
-	syncer      *syncengine.Syncer
-	roots       []config.Root
-	homeDir     string
-	homeEntries []tuishell.HomeEntry
-	cfg         *config.Config
-	envPath     string
-	sharePolicy customcfg.SharePolicy
+	syncer        *syncengine.Syncer
+	roots         []config.Root
+	homeEntries   []tuishell.HomeEntry
+	cfg           *config.Config
+	envPath       string
+	sharePolicy   customcfg.SharePolicy
+	configWarning string
 }
 
 var _ tuishell.Backend = (*backend)(nil)
 
 var errR2NotConfigured = errors.New("R2 not configured")
 
-func newBackend(syncer *syncengine.Syncer, roots []config.Root, homeEntries []tuishell.HomeEntry, homeDir string, cfg *config.Config, envPath string, sharePolicy customcfg.SharePolicy) *backend {
+var errBackendNotInitialized = errors.New("backend: not initialized")
+
+func newBackend(syncer *syncengine.Syncer, roots []config.Root, homeEntries []tuishell.HomeEntry, cfg *config.Config, envPath string, sharePolicy customcfg.SharePolicy, configWarning string) *backend {
 	return &backend{
-		syncer:      syncer,
-		roots:       roots,
-		homeDir:     homeDir,
-		homeEntries: homeEntries,
-		cfg:         cfg,
-		envPath:     envPath,
-		sharePolicy: sharePolicy,
+		syncer:        syncer,
+		roots:         roots,
+		homeEntries:   homeEntries,
+		cfg:           cfg,
+		envPath:       envPath,
+		sharePolicy:   sharePolicy,
+		configWarning: configWarning,
 	}
 }
 
@@ -118,25 +120,88 @@ func shortenHome(path, homeDir string) string {
 	return p
 }
 
-var (
-	urlRe = regexp.MustCompile("https?://[^ \t\r\n\"]+")
-	sigRe = regexp.MustCompile("(?i)(X-Amz-Signature|X-Amz-Credential|Signature)=[^&\\s\"]+")
-)
+// isStrippedRune mirrors tuishell's display guard: C0/C1/DEL controls
+// and bidi/format spoofers must never reach a terminal or a log line.
+func isStrippedRune(r rune) bool {
+	switch {
+	case r < 0x20 || (r >= 0x7f && r <= 0x9f):
+		return true
+	case r >= 0x202a && r <= 0x202e:
+		return true
+	case r >= 0x2066 && r <= 0x2069:
+		return true
+	case r == 0xfeff:
+		return true
+	}
+	return false
+}
 
-// sanitize removes credential values, endpoint/bucket/account strings,
-// and signed-URL material from an error message (same small approach as
-// cmd/r2smoke, duplicated here because cmd packages are not importable).
-func (b *backend) sanitize(s string) string {
-	if b != nil && b.cfg != nil {
-		for _, v := range []string{b.cfg.SecretAccessKey, b.cfg.AccessKeyID, b.cfg.AccountID, b.cfg.BucketName, b.cfg.Endpoint(), strings.TrimPrefix(b.cfg.Endpoint(), "https://")} {
-			if v != "" {
-				s = strings.ReplaceAll(s, v, "<redacted>")
-			}
+func stripTerminalControl(s string) string {
+	if !strings.ContainsFunc(s, isStrippedRune) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if !isStrippedRune(r) {
+			b.WriteRune(r)
 		}
 	}
-	s = sigRe.ReplaceAllString(s, "$1=<redacted>")
-	s = urlRe.ReplaceAllString(s, "<redacted-url>")
-	return s
+	return b.String()
+}
+
+// sanitizeString removes credential values, endpoint/bucket/account
+// strings, and signed-URL material from s, then strips terminal
+// control runes. It is package-level so main can sanitize startup
+// errors with the same rules. cfg may be nil.
+func sanitizeString(s string, cfg *config.Config) string {
+	return sanitize.String(s, cfg)
+}
+
+// sanitize removes credential values, endpoint/bucket/account strings,
+// and signed-URL material from an error message via sanitizeString.
+func (b *backend) sanitize(s string) string {
+	var cfg *config.Config
+	if b != nil {
+		cfg = b.cfg
+	}
+	return sanitizeString(s, cfg)
+}
+
+// audit appends one best-effort line to r2-sync-audit.log next to the
+// env file: RFC3339 time, op, target (a remote key or root prefix
+// only — never a full URL, secret, or file content), and result.
+// Any failure (including a missing directory) is swallowed so logging
+// can never break the operation being audited.
+func (b *backend) audit(op, target, result string) {
+	if b == nil {
+		return
+	}
+	dir := "."
+	if b.envPath != "" {
+		dir = filepath.Dir(b.envPath)
+	}
+	target = strings.Join(strings.Fields(stripTerminalControl(target)), "_")
+	if target == "" {
+		target = "-"
+	}
+	line := fmt.Sprintf("%s op=%s target=%s result=%s\n", time.Now().Format(time.RFC3339), op, target, result)
+	f, err := os.OpenFile(filepath.Join(dir, "r2-sync-audit.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.WriteString(line)
+}
+
+func (b *backend) rootPrefix(rootIndex int) string {
+	if b == nil || rootIndex < 0 || rootIndex >= len(b.roots) {
+		return "-"
+	}
+	if p := b.roots[rootIndex].RemotePrefix; p != "" {
+		return p
+	}
+	return "-"
 }
 
 func (b *backend) errOut(err error) error {
@@ -146,17 +211,13 @@ func (b *backend) errOut(err error) error {
 	return errors.New(b.sanitize(err.Error()))
 }
 
-// manifestProbeKey is the remote key of root's manifest object. It
-// mirrors syncengine's prefix normalization (trailing slash) so a root
-// prefix without one still probes the right key.
-func manifestProbeKey(prefix string) string {
-	if prefix != "" && !strings.HasSuffix(prefix, "/") {
-		prefix += "/"
-	}
-	return prefix + "manifest.json"
-}
-
 func (b *backend) Home(ctx context.Context) (tuishell.HomeData, error) {
+	if b == nil {
+		return tuishell.HomeData{}, errBackendNotInitialized
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return tuishell.HomeData{}, err
 	}
@@ -171,8 +232,9 @@ func (b *backend) Home(ctx context.Context) (tuishell.HomeData, error) {
 		name = "user"
 	}
 	data := tuishell.HomeData{
-		UserName: name,
-		Entries:  b.homeEntries,
+		UserName:      name,
+		Entries:       b.homeEntries,
+		ConfigWarning: b.configWarning,
 	}
 	if missing := b.missingKeys(); len(missing) > 0 {
 		data.SetupNeeded = true
@@ -197,7 +259,7 @@ func (b *backend) Home(ctx context.Context) (tuishell.HomeData, error) {
 			}
 		}
 	}
-	firstKey := manifestProbeKey(b.roots[0].RemotePrefix)
+	firstKey := syncengine.ManifestKey(b.roots[0].RemotePrefix)
 	objs, err := rem.List(probeCtx, firstKey)
 	if err != nil {
 		return data, nil
@@ -205,7 +267,7 @@ func (b *backend) Home(ctx context.Context) (tuishell.HomeData, error) {
 	data.Connected = true
 	consider(objs, firstKey)
 	for _, root := range b.roots[1:] {
-		key := manifestProbeKey(root.RemotePrefix)
+		key := syncengine.ManifestKey(root.RemotePrefix)
 		objs, err := rem.List(probeCtx, key)
 		if err != nil {
 			continue
@@ -217,6 +279,12 @@ func (b *backend) Home(ctx context.Context) (tuishell.HomeData, error) {
 }
 
 func (b *backend) Setup(ctx context.Context) (tuishell.SetupData, error) {
+	if b == nil {
+		return tuishell.SetupData{}, errBackendNotInitialized
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return tuishell.SetupData{}, err
 	}
@@ -251,7 +319,14 @@ func (b *backend) Setup(ctx context.Context) (tuishell.SetupData, error) {
 }
 
 func (b *backend) SaveSetup(ctx context.Context, values map[string]string) error {
+	if b == nil {
+		return errBackendNotInitialized
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
+		b.audit("save-setup", "-", "error")
 		return err
 	}
 	merged := make(map[string]string, len(setupKeys))
@@ -268,20 +343,29 @@ func (b *backend) SaveSetup(ctx context.Context, values map[string]string) error
 			}
 		}
 	}
+	// Trim the whole merged set (existing cfg values included) so a
+	// padded stored value cannot fail validation or be written back.
+	for _, key := range setupKeys {
+		merged[key] = strings.TrimSpace(merged[key])
+	}
 	for _, key := range setupKeys {
 		if msg := config.ValidateValue(key, merged[key]); msg != "" {
+			b.audit("save-setup", "-", "error")
 			return fmt.Errorf("%s: %s", key, msg)
 		}
 	}
 	if err := config.WriteEnvFile(b.envPath, merged); err != nil {
+		b.audit("save-setup", "-", "error")
 		return b.errOut(err)
 	}
 	newCfg, err := config.Load(b.envPath)
 	if err != nil {
+		b.audit("save-setup", "-", "error")
 		return b.errOut(err)
 	}
 	r2, err := remote.NewR2(newCfg)
 	if err != nil {
+		b.audit("save-setup", "-", "error")
 		return b.errOut(err)
 	}
 	b.cfg = newCfg
@@ -290,12 +374,22 @@ func (b *backend) SaveSetup(ctx context.Context, values map[string]string) error
 	} else {
 		b.syncer.Remote = r2
 	}
+	b.audit("save-setup", "-", "ok")
 	return nil
 }
 
 func (b *backend) Plan(ctx context.Context, rootIndex int) ([]tuishell.EntryDTO, error) {
+	if b == nil {
+		return nil, errBackendNotInitialized
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if len(b.missingKeys()) > 0 {
 		return nil, errR2NotConfigured
+	}
+	if b.syncer == nil {
+		return nil, errors.New("backend: nil syncer")
 	}
 	plan, err := b.diffFresh(ctx, rootIndex)
 	if err != nil {
@@ -321,7 +415,13 @@ func (b *backend) diffFresh(ctx context.Context, rootIndex int) (syncengine.Plan
 	root := b.roots[rootIndex]
 	local, err := localtree.Scan(root)
 	if err != nil {
-		return syncengine.Plan{}, b.errOut(err)
+		var scanErr *localtree.ScanError
+		if !errors.As(err, &scanErr) {
+			return syncengine.Plan{}, b.errOut(err)
+		}
+		// Partial scan: proceed with the entries that did scan; the
+		// unreadable paths are simply absent from this plan instead
+		// of aborting the whole root.
 	}
 	plan, err := b.syncer.Diff(ctx, root, local)
 	if err != nil {
@@ -367,11 +467,24 @@ func subsetPlan(plan syncengine.Plan, paths []string) syncengine.Plan {
 }
 
 func (b *backend) Push(ctx context.Context, rootIndex int, paths []string, onProgress func(tuishell.ProgressDTO)) (tuishell.OpResult, error) {
+	if b == nil {
+		return tuishell.OpResult{}, errBackendNotInitialized
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	target := b.rootPrefix(rootIndex)
 	if len(b.missingKeys()) > 0 {
+		b.audit("push", target, "error")
 		return tuishell.OpResult{}, errR2NotConfigured
+	}
+	if b.syncer == nil {
+		b.audit("push", target, "error")
+		return tuishell.OpResult{}, errors.New("backend: nil syncer")
 	}
 	plan, err := b.diffFresh(ctx, rootIndex)
 	if err != nil {
+		b.audit("push", target, "error")
 		return tuishell.OpResult{}, err
 	}
 	only := make(map[string]bool, len(paths))
@@ -385,16 +498,34 @@ func (b *backend) Push(ctx context.Context, rootIndex int, paths []string, onPro
 			onProgress(b.progressDTO(ev))
 		}
 	})
+	if err != nil {
+		b.audit("push", target, "error")
+	} else {
+		b.audit("push", target, "ok")
+	}
 	return opResult(res), b.errOut(err)
 }
 
 // Pull may filter the plan: it writes no manifest, so dropping unselected entries here is safe (unlike Push).
 func (b *backend) Pull(ctx context.Context, rootIndex int, paths []string, onProgress func(tuishell.ProgressDTO)) (tuishell.OpResult, error) {
+	if b == nil {
+		return tuishell.OpResult{}, errBackendNotInitialized
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	target := b.rootPrefix(rootIndex)
 	if len(b.missingKeys()) > 0 {
+		b.audit("pull", target, "error")
 		return tuishell.OpResult{}, errR2NotConfigured
+	}
+	if b.syncer == nil {
+		b.audit("pull", target, "error")
+		return tuishell.OpResult{}, errors.New("backend: nil syncer")
 	}
 	plan, err := b.diffFresh(ctx, rootIndex)
 	if err != nil {
+		b.audit("pull", target, "error")
 		return tuishell.OpResult{}, err
 	}
 	res, err := b.syncer.PullWithProgress(ctx, subsetPlan(plan, paths), func(ev syncengine.ProgressEvent) {
@@ -402,6 +533,11 @@ func (b *backend) Pull(ctx context.Context, rootIndex int, paths []string, onPro
 			onProgress(b.progressDTO(ev))
 		}
 	})
+	if err != nil {
+		b.audit("pull", target, "error")
+	} else {
+		b.audit("pull", target, "ok")
+	}
 	return opResult(res), b.errOut(err)
 }
 
@@ -428,13 +564,22 @@ func opResult(res syncengine.Result) tuishell.OpResult {
 }
 
 func (b *backend) Share(ctx context.Context, path string, expiry time.Duration, onProgress func(tuishell.ShareProgressDTO)) (tuishell.ShareResultDTO, error) {
+	if b == nil {
+		return tuishell.ShareResultDTO{}, errBackendNotInitialized
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if len(b.missingKeys()) > 0 {
+		b.audit("share", "-", "error")
 		return tuishell.ShareResultDTO{}, errR2NotConfigured
 	}
-	if b == nil || b.syncer == nil {
+	if b.syncer == nil {
+		b.audit("share", "-", "error")
 		return tuishell.ShareResultDTO{}, errors.New("backend: nil syncer")
 	}
 	if b.syncer.Remote == nil {
+		b.audit("share", "-", "error")
 		return tuishell.ShareResultDTO{}, errors.New("backend: nil remote")
 	}
 	svc := share.Service{Remote: b.syncer.Remote, Policy: b.sharePolicy}
@@ -444,8 +589,10 @@ func (b *backend) Share(ctx context.Context, path string, expiry time.Duration, 
 		}
 	})
 	if err != nil {
+		b.audit("share", res.Key, "error")
 		return tuishell.ShareResultDTO{}, b.errOut(err)
 	}
+	b.audit("share", res.Key, "ok")
 	return tuishell.ShareResultDTO{
 		URL:       res.URL,
 		Key:       res.Key,
@@ -457,24 +604,37 @@ func (b *backend) Share(ctx context.Context, path string, expiry time.Duration, 
 }
 
 func (b *backend) DeleteShare(ctx context.Context, key string) error {
+	if b == nil {
+		return errBackendNotInitialized
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if len(b.missingKeys()) > 0 {
+		b.audit("delete-share", key, "error")
 		return errR2NotConfigured
 	}
 	if !strings.HasPrefix(key, "Share/") {
-		return fmt.Errorf("backend: refusing to delete non-share key %q", key)
+		b.audit("delete-share", key, "error")
+		return errors.New(b.sanitize(fmt.Sprintf("backend: refusing to delete non-share key %q", key)))
 	}
-	if b == nil || b.syncer == nil {
+	if b.syncer == nil {
+		b.audit("delete-share", key, "error")
 		return errors.New("backend: nil syncer")
 	}
 	if b.syncer.Remote == nil {
+		b.audit("delete-share", key, "error")
 		return errors.New("backend: nil remote")
 	}
 	deleter, ok := b.syncer.Remote.(remote.Deleter)
 	if !ok {
+		b.audit("delete-share", key, "error")
 		return errors.New("backend: remote does not support delete")
 	}
 	if err := deleter.Delete(ctx, key); err != nil {
+		b.audit("delete-share", key, "error")
 		return b.errOut(err)
 	}
+	b.audit("delete-share", key, "ok")
 	return nil
 }

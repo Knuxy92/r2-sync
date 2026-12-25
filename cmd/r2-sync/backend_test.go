@@ -66,7 +66,7 @@ func setupBackend(t *testing.T) (*backend, *syncengine.Syncer, string, []config.
 	if err != nil {
 		t.Fatalf("ResolveShare: %v", err)
 	}
-	b := newBackend(syncer, roots, entries, home, cfg, filepath.Join(home, ".env"), policy)
+	b := newBackend(syncer, roots, entries, cfg, filepath.Join(home, ".env"), policy, "")
 	return b, syncer, home, roots
 }
 
