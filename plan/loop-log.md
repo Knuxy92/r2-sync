@@ -413,6 +413,11 @@ Next: รอผู้ใช้ตรวจแผนและเคาะคำ�
 - แผน Git (git-checkpoint): commit งานแผนปัจจุบันก่อนเริ่มงานโค้ดก้อนแรก; หลัง main verify แต่ละรอบให้ commit ทันทีแยกตามก้อน
   (feat(remote) seams / feat(config) share policy / feat(share) service / feat(tui) share flow / docs(plan) log+usage) ห้ามรวมข้ามก้อนใหญ่
 Next: Phase 1 dispatch — 19a (remote seams) + 19c (share policy ใน config.yaml) ขนานกัน
+### Phase 1 ผล 19a+19c (main-verified PASS) — Share Service Step 11
+- 19a internal/remote: Presigner/Deleter เป็น optional seams แยกจาก Remote เดิม (R2 ใช้ PresignedGetObject/RemoveObject, Fake คืน fake://presigned/... และ delete แบบ idempotent), error มีชื่อ key อย่างเดียว; R2 presign offline ด้วย dummy config ผ่าน (เซ็น local ไม่แตะ network) — พฤติกรรมบน R2 จริงยัง unverified รอ smoke Round 21
+- 19c internal/customcfg: File.Share + ResolveShare (8 กฎ default exclude=true ทุกกฎ, envFiles/secretKeys ล็อก true ตายตัวแก้ใน yaml ไม่ได้, unknown rule error ชื่อแรกแบบ deterministic), พฤติกรรม Custom เดิมไม่เปลี่ยน
+- Main รันซ้ำ: gofmt/vet/test ทุก package ผ่าน (remote 14/14, customcfg 17/17)
+Next: Phase 2 Round 19b — internal/share (เดินไฟล์ตาม policy, folder เป็น zip object เดียว, single file ตรง ๆ, random id + prefix, progress events) ยังไม่แตะ R2 จริง
 
 
 
