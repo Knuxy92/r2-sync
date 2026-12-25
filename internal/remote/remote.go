@@ -30,3 +30,15 @@ type Remote interface {
 	Get(ctx context.Context, key string) (io.ReadCloser, error)
 	Put(ctx context.Context, key string, body io.Reader, size int64) error
 }
+
+// Presigner is an optional capability, separate from Remote, for adapters
+// that can mint expiring download URLs (used by the Share Service).
+type Presigner interface {
+	PresignGet(ctx context.Context, key string, expiry time.Duration) (string, error)
+}
+
+// Deleter is an optional capability, separate from Remote, for adapters
+// that can delete objects (used by the Share Service).
+type Deleter interface {
+	Delete(ctx context.Context, key string) error
+}

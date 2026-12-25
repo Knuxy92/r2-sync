@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -21,6 +23,10 @@ type R2 struct {
 }
 
 var _ Remote = (*R2)(nil)
+
+var _ Presigner = (*R2)(nil)
+
+var _ Deleter = (*R2)(nil)
 
 // NewR2 builds an R2 adapter from cfg. It performs no network I/O: minio.New
 // only validates the endpoint and options, so construction is safe in tests
@@ -93,6 +99,24 @@ func (r *R2) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 func (r *R2) Put(ctx context.Context, key string, body io.Reader, size int64) error {
 	if _, err := r.client.PutObject(ctx, r.bucket, key, body, size, minio.PutObjectOptions{}); err != nil {
 		return fmt.Errorf("remote: put %q: %w", key, err)
+	}
+	return nil
+}
+
+// PresignGet returns a presigned URL for key valid for expiry.
+func (r *R2) PresignGet(ctx context.Context, key string, expiry time.Duration) (string, error) {
+	u, err := r.client.PresignedGetObject(ctx, r.bucket, key, expiry, url.Values{})
+	if err != nil {
+		return "", fmt.Errorf("remote: presign get %q: %w", key, err)
+	}
+	return u.String(), nil
+}
+
+// Delete removes key. A missing key is not an error, matching S3
+// RemoveObject semantics.
+func (r *R2) Delete(ctx context.Context, key string) error {
+	if err := r.client.RemoveObject(ctx, r.bucket, key, minio.RemoveObjectOptions{}); err != nil {
+		return fmt.Errorf("remote: delete %q: %w", key, err)
 	}
 	return nil
 }

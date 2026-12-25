@@ -30,6 +30,10 @@ func NewFake() *Fake {
 
 var _ Remote = (*Fake)(nil)
 
+var _ Presigner = (*Fake)(nil)
+
+var _ Deleter = (*Fake)(nil)
+
 // List returns the objects whose key has prefix, sorted by key.
 func (f *Fake) List(ctx context.Context, prefix string) ([]Object, error) {
 	if err := ctx.Err(); err != nil {
@@ -90,5 +94,29 @@ func (f *Fake) Put(ctx context.Context, key string, body io.Reader, size int64) 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.objects[key] = storedObject{data: data, updatedAt: time.Now().UTC()}
+	return nil
+}
+
+// PresignGet returns a deterministic fake URL for key. A non-positive
+// expiry is an error.
+func (f *Fake) PresignGet(ctx context.Context, key string, expiry time.Duration) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if expiry <= 0 {
+		return "", fmt.Errorf("remote: presign get %q: expiry must be positive", key)
+	}
+	return fmt.Sprintf("fake://presigned/%s?expiry=%s", key, expiry.String()), nil
+}
+
+// Delete removes key if present. Deleting a missing key returns nil,
+// matching S3 RemoveObject idempotency.
+func (f *Fake) Delete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.objects, key)
 	return nil
 }

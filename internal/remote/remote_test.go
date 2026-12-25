@@ -244,3 +244,98 @@ func TestFakeConcurrentPutListGet(t *testing.T) {
 		}
 	}
 }
+
+func TestFakePresignGetDeterministicFormat(t *testing.T) {
+	fake := NewFake()
+	cases := []struct {
+		key    string
+		expiry time.Duration
+		want   string
+	}{
+		{"Share/abc123/file.txt", 2 * time.Hour, "fake://presigned/Share/abc123/file.txt?expiry=2h0m0s"},
+		{"Share/abc123/archive.zip", 90 * time.Minute, "fake://presigned/Share/abc123/archive.zip?expiry=1h30m0s"},
+		{"k", 24 * time.Hour, "fake://presigned/k?expiry=24h0m0s"},
+	}
+	for _, tc := range cases {
+		got, err := fake.PresignGet(context.Background(), tc.key, tc.expiry)
+		if err != nil {
+			t.Fatalf("PresignGet(%q, %v): %v", tc.key, tc.expiry, err)
+		}
+		if got != tc.want {
+			t.Errorf("PresignGet(%q, %v) = %q, want %q", tc.key, tc.expiry, got, tc.want)
+		}
+	}
+}
+
+func TestFakePresignGetNonPositiveExpiry(t *testing.T) {
+	fake := NewFake()
+	for _, expiry := range []time.Duration{0, -time.Hour} {
+		got, err := fake.PresignGet(context.Background(), "Share/abc/file.txt", expiry)
+		if err == nil {
+			t.Fatalf("PresignGet(expiry=%v) succeeded with %q, want error", expiry, got)
+		}
+		if got != "" {
+			t.Errorf("PresignGet(expiry=%v) returned %q alongside error, want empty", expiry, got)
+		}
+		if !strings.Contains(err.Error(), "Share/abc/file.txt") {
+			t.Errorf("PresignGet(expiry=%v) error = %v, want it to name the key", expiry, err)
+		}
+	}
+}
+
+func TestFakeDeleteExistingKey(t *testing.T) {
+	fake := NewFake()
+	mustPut(t, fake, "Share/abc/file.txt", "data")
+
+	if err := fake.Delete(context.Background(), "Share/abc/file.txt"); err != nil {
+		t.Fatalf("Delete(existing): %v", err)
+	}
+	if _, err := fake.Get(context.Background(), "Share/abc/file.txt"); !errors.Is(err, ErrNotExist) {
+		t.Fatalf("Get after Delete error = %v, want errors.Is(err, ErrNotExist)", err)
+	}
+}
+
+func TestFakeDeleteMissingKeyReturnsNil(t *testing.T) {
+	fake := NewFake()
+	if err := fake.Delete(context.Background(), "no/such/key"); err != nil {
+		t.Fatalf("Delete(missing) = %v, want nil (idempotent)", err)
+	}
+	// Deleting again stays nil.
+	mustPut(t, fake, "k", "v")
+	if err := fake.Delete(context.Background(), "k"); err != nil {
+		t.Fatalf("Delete(k): %v", err)
+	}
+	if err := fake.Delete(context.Background(), "k"); err != nil {
+		t.Fatalf("second Delete(k) = %v, want nil", err)
+	}
+}
+
+// Offline only: presigning locally must not need access to the real bucket.
+// If the client insists on a network round-trip (e.g. bucket-location
+// lookup) against the dummy endpoint, skip instead of hanging.
+func TestR2PresignGetOfflineDummyConfig(t *testing.T) {
+	cfg := &config.Config{
+		AccessKeyID:     "dummy-access-key-id",
+		SecretAccessKey: "dummy-secret-access-key",
+		BucketName:      "dummy-bucket",
+		AccountID:       "0123456789abcdef0123456789abcdef",
+	}
+	r, err := NewR2(cfg)
+	if err != nil {
+		t.Fatalf("NewR2(dummy): %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	const key = "Share/dummy-id/file.txt"
+	u, err := r.PresignGet(ctx, key, time.Hour)
+	if err != nil {
+		t.Skipf("offline presign unavailable with dummy config (network/location lookup): %v", err)
+	}
+	for _, want := range []string{"dummy-bucket", key, "X-Amz-Signature="} {
+		if !strings.Contains(u, want) {
+			t.Fatalf("presigned URL %q missing %q", u, want)
+		}
+	}
+}
