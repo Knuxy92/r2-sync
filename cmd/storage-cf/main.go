@@ -3,18 +3,18 @@ package main
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 
 	tea "charm.land/bubbletea/v2"
 
 	"storage-cf/internal/config"
+	"storage-cf/internal/customcfg"
 	"storage-cf/internal/remote"
 	"storage-cf/internal/syncengine"
-	"storage-cf/internal/tui"
+	"storage-cf/internal/tuishell"
 )
 
 func main() {
-	envPath := findEnvFile()
+	envPath := config.FindFile(".env")
 	cfg, err := config.Load(envPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -25,33 +25,27 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	roots, err := config.DefaultRoots()
+	builtin, err := config.DefaultRoots()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	model := tui.New(roots, syncengine.NewSyncer(r2))
+	customFile, err := customcfg.Load(config.FindFile("config.yaml"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	resolved := customcfg.Resolve(customFile, homeDir, []string{"Skills", "Config"})
+	roots, homeEntries := assembleRoots(builtin, resolved, homeDir)
+	b := newBackend(syncengine.NewSyncer(r2), roots, homeEntries, homeDir, cfg)
+	model := tuishell.New(b)
 	if _, err := tea.NewProgram(model).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-}
-
-// findEnvFile prefers .env in the working directory, then .env next to the
-// executable. If neither exists it still returns the working-directory path:
-// config.Load tolerates a missing file so env-only configuration works.
-func findEnvFile() string {
-	const cwdEnv = ".env"
-	if _, err := os.Stat(cwdEnv); err == nil {
-		return cwdEnv
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return cwdEnv
-	}
-	candidate := filepath.Join(filepath.Dir(exe), ".env")
-	if _, err := os.Stat(candidate); err == nil {
-		return candidate
-	}
-	return cwdEnv
 }

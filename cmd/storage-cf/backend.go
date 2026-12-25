@@ -1,0 +1,323 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/user"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"storage-cf/internal/config"
+	"storage-cf/internal/customcfg"
+	"storage-cf/internal/localtree"
+	"storage-cf/internal/remote"
+	"storage-cf/internal/syncengine"
+	"storage-cf/internal/tuishell"
+)
+
+// backend is the real tuishell.Backend: it adapts the sync engine to the
+// shell's DTO seam. Errors returned to the shell are sanitized so no
+// credential, endpoint, bucket, account, or signed-URL material leaks.
+type backend struct {
+	syncer      *syncengine.Syncer
+	roots       []config.Root
+	homeDir     string
+	homeEntries []tuishell.HomeEntry
+	cfg         *config.Config
+}
+
+var _ tuishell.Backend = (*backend)(nil)
+
+func newBackend(syncer *syncengine.Syncer, roots []config.Root, homeEntries []tuishell.HomeEntry, homeDir string, cfg *config.Config) *backend {
+	return &backend{
+		syncer:      syncer,
+		roots:       roots,
+		homeDir:     homeDir,
+		homeEntries: homeEntries,
+		cfg:         cfg,
+	}
+}
+
+// assembleRoots builds the ordered root list (builtins first, then enabled
+// custom roots in file order) together with the matching Home entries.
+// Both main and the backend tests use this one constructor path.
+func assembleRoots(builtin []config.Root, resolved []customcfg.ResolvedEntry, homeDir string) ([]config.Root, []tuishell.HomeEntry) {
+	roots := make([]config.Root, 0, len(builtin)+len(resolved))
+	roots = append(roots, builtin...)
+	var entries []tuishell.HomeEntry
+	for i, r := range builtin {
+		entries = append(entries, tuishell.HomeEntry{
+			Title:       titleCase(r.Name),
+			DisplayPath: shortenHome(r.LocalPath, homeDir),
+			RootIndex:   i,
+		})
+	}
+	for _, res := range resolved {
+		if res.Root != nil {
+			entries = append(entries, tuishell.HomeEntry{
+				Title:       res.Title,
+				DisplayPath: shortenHome(res.Root.LocalPath, homeDir),
+				Note:        res.Note,
+				RootIndex:   len(roots),
+			})
+			roots = append(roots, *res.Root)
+			continue
+		}
+		entries = append(entries, tuishell.HomeEntry{
+			Title:          res.Title,
+			DisplayPath:    res.DisplayPath,
+			DisabledReason: res.DisabledReason,
+			Note:           res.Note,
+			RootIndex:      -1,
+		})
+	}
+	return roots, entries
+}
+
+func titleCase(s string) string {
+	if s == "" {
+		return s
+	}
+	r := []rune(s)
+	r[0] = []rune(strings.ToUpper(string(r[0])))[0]
+	return string(r)
+}
+
+// shortenHome replaces the homeDir prefix of path with "~" and converts
+// separators to slashes. Paths outside homeDir are returned slashified.
+func shortenHome(path, homeDir string) string {
+	p := filepath.ToSlash(path)
+	if homeDir == "" {
+		return p
+	}
+	h := filepath.ToSlash(homeDir)
+	if p == h {
+		return "~"
+	}
+	if strings.HasPrefix(p, h+"/") {
+		return "~" + p[len(h):]
+	}
+	return p
+}
+
+var (
+	urlRe = regexp.MustCompile("https?://[^ \t\r\n\"]+")
+	sigRe = regexp.MustCompile("(?i)(X-Amz-Signature|X-Amz-Credential|Signature)=[^&\\s\"]+")
+)
+
+// sanitize removes credential values, endpoint/bucket/account strings,
+// and signed-URL material from an error message (same small approach as
+// cmd/r2smoke, duplicated here because cmd packages are not importable).
+func (b *backend) sanitize(s string) string {
+	if b != nil && b.cfg != nil {
+		for _, v := range []string{b.cfg.SecretAccessKey, b.cfg.AccessKeyID, b.cfg.AccountID, b.cfg.BucketName, b.cfg.Endpoint(), strings.TrimPrefix(b.cfg.Endpoint(), "https://")} {
+			if v != "" {
+				s = strings.ReplaceAll(s, v, "<redacted>")
+			}
+		}
+	}
+	s = sigRe.ReplaceAllString(s, "$1=<redacted>")
+	s = urlRe.ReplaceAllString(s, "<redacted-url>")
+	return s
+}
+
+func (b *backend) errOut(err error) error {
+	if err == nil {
+		return nil
+	}
+	return errors.New(b.sanitize(err.Error()))
+}
+
+// manifestProbeKey is the remote key of root's manifest object. It
+// mirrors syncengine's prefix normalization (trailing slash) so a root
+// prefix without one still probes the right key.
+func manifestProbeKey(prefix string) string {
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	return prefix + "manifest.json"
+}
+
+func (b *backend) Home(ctx context.Context) (tuishell.HomeData, error) {
+	if err := ctx.Err(); err != nil {
+		return tuishell.HomeData{}, err
+	}
+	name := ""
+	if u, err := user.Current(); err == nil && u != nil {
+		name = u.Username
+	}
+	if name == "" {
+		name = os.Getenv("USERNAME")
+	}
+	if name == "" {
+		name = "user"
+	}
+	data := tuishell.HomeData{
+		UserName: name,
+		Entries:  b.homeEntries,
+	}
+	// Probe reality: no enabled roots (or no remote) means disconnected
+	// without touching the network. A failed probe is data for the Home
+	// screen, not a fatal error, and no probe error text ever reaches
+	// HomeData.
+	if b.syncer == nil || b.syncer.Remote == nil || len(b.roots) == 0 {
+		return data, nil
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	rem := b.syncer.Remote
+	var last time.Time
+	consider := func(objs []remote.Object, key string) {
+		for _, o := range objs {
+			if o.Key == key && o.UpdatedAt.After(last) {
+				last = o.UpdatedAt
+			}
+		}
+	}
+	firstKey := manifestProbeKey(b.roots[0].RemotePrefix)
+	objs, err := rem.List(probeCtx, firstKey)
+	if err != nil {
+		return data, nil
+	}
+	data.Connected = true
+	consider(objs, firstKey)
+	for _, root := range b.roots[1:] {
+		key := manifestProbeKey(root.RemotePrefix)
+		objs, err := rem.List(probeCtx, key)
+		if err != nil {
+			continue
+		}
+		consider(objs, key)
+	}
+	data.LastSync = last
+	return data, nil
+}
+
+func (b *backend) Plan(ctx context.Context, rootIndex int) ([]tuishell.EntryDTO, error) {
+	plan, err := b.diffFresh(ctx, rootIndex)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]tuishell.EntryDTO, 0, len(plan.Entries))
+	for _, e := range plan.Entries {
+		out = append(out, entryDTO(e))
+	}
+	return out, nil
+}
+
+func (b *backend) diffFresh(ctx context.Context, rootIndex int) (syncengine.Plan, error) {
+	if b == nil || b.syncer == nil {
+		return syncengine.Plan{}, errors.New("backend: nil syncer")
+	}
+	if rootIndex < 0 || rootIndex >= len(b.roots) {
+		return syncengine.Plan{}, fmt.Errorf("backend: root index %d out of range", rootIndex)
+	}
+	if err := ctx.Err(); err != nil {
+		return syncengine.Plan{}, err
+	}
+	root := b.roots[rootIndex]
+	local, err := localtree.Scan(root)
+	if err != nil {
+		return syncengine.Plan{}, b.errOut(err)
+	}
+	plan, err := b.syncer.Diff(ctx, root, local)
+	if err != nil {
+		return syncengine.Plan{}, b.errOut(err)
+	}
+	return plan, nil
+}
+
+func entryDTO(e syncengine.PlanEntry) tuishell.EntryDTO {
+	dto := tuishell.EntryDTO{
+		RelPath:       e.RelPath,
+		LocalSize:     e.LocalSize,
+		RemoteSize:    e.RemoteSize,
+		RemoteMissing: e.RemoteObjectMissing,
+		LocalHash:     e.LocalSHA256,
+		RemoteHash:    e.RemoteSHA256,
+	}
+	switch e.Status {
+	case syncengine.StatusLocalOnly:
+		dto.Status = tuishell.StatusLocalOnly
+	case syncengine.StatusDiffers:
+		dto.Status = tuishell.StatusDiffers
+	case syncengine.StatusRemoteOnly:
+		dto.Status = tuishell.StatusRemoteOnly
+	default:
+		dto.Status = tuishell.StatusSynced
+	}
+	return dto
+}
+
+func subsetPlan(plan syncengine.Plan, paths []string) syncengine.Plan {
+	want := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		want[p] = true
+	}
+	var entries []syncengine.PlanEntry
+	for _, e := range plan.Entries {
+		if want[e.RelPath] {
+			entries = append(entries, e)
+		}
+	}
+	return syncengine.Plan{Root: plan.Root, Entries: entries}
+}
+
+func (b *backend) Push(ctx context.Context, rootIndex int, paths []string, onProgress func(tuishell.ProgressDTO)) (tuishell.OpResult, error) {
+	plan, err := b.diffFresh(ctx, rootIndex)
+	if err != nil {
+		return tuishell.OpResult{}, err
+	}
+	only := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		only[p] = true
+	}
+	// Full plan + only: engine uploads just the subset but builds the
+	// manifest from the full plan, so unselected files are not dropped.
+	res, err := b.syncer.PushWithProgressSubset(ctx, plan, only, func(ev syncengine.ProgressEvent) {
+		if onProgress != nil {
+			onProgress(b.progressDTO(ev))
+		}
+	})
+	return opResult(res), b.errOut(err)
+}
+
+// Pull may filter the plan: it writes no manifest, so dropping unselected entries here is safe (unlike Push).
+func (b *backend) Pull(ctx context.Context, rootIndex int, paths []string, onProgress func(tuishell.ProgressDTO)) (tuishell.OpResult, error) {
+	plan, err := b.diffFresh(ctx, rootIndex)
+	if err != nil {
+		return tuishell.OpResult{}, err
+	}
+	res, err := b.syncer.PullWithProgress(ctx, subsetPlan(plan, paths), func(ev syncengine.ProgressEvent) {
+		if onProgress != nil {
+			onProgress(b.progressDTO(ev))
+		}
+	})
+	return opResult(res), b.errOut(err)
+}
+
+func (b *backend) progressDTO(ev syncengine.ProgressEvent) tuishell.ProgressDTO {
+	dto := tuishell.ProgressDTO{
+		RelPath: ev.RelPath,
+		Done:    ev.Done,
+		Total:   ev.Total,
+		Failed:  ev.Failed,
+	}
+	if ev.Err != nil {
+		dto.Err = b.sanitize(ev.Err.Error())
+	}
+	return dto
+}
+
+func opResult(res syncengine.Result) tuishell.OpResult {
+	return tuishell.OpResult{
+		Uploaded:    res.Uploaded,
+		Downloaded:  res.Downloaded,
+		Failed:      res.Failed,
+		FailedPaths: res.FailedPaths,
+	}
+}

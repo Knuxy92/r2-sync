@@ -1,0 +1,1728 @@
+// Package tuishell is the Bubble Tea v2 shell for storage-cf. It imports
+// no engine/repository code: all data arrives through the Backend seam
+// (backend.go). MockBackend serves the original mock dataset for
+// cmd/tui-preview and the shell tests; the real backend lives in
+// cmd/storage-cf.
+package tuishell
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+)
+
+var (
+	styleBold       = lipgloss.NewStyle().Bold(true)
+	styleGreen      = lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
+	styleYellow     = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
+	styleBlue       = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
+	styleGray       = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	styleRed        = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
+	styleMenuCursor = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6"))
+)
+
+func (s status) style() lipgloss.Style {
+	switch s {
+	case statusLocalOnly:
+		return styleGreen
+	case statusDiffers:
+		return styleYellow
+	case statusRemoteOnly:
+		return styleBlue
+	default:
+		return styleGray
+	}
+}
+
+func (s status) coloredSymbol() string { return s.style().Render(s.symbol()) }
+
+type filterMode int
+
+const (
+	filterHideSynced filterMode = iota
+	filterAll
+	filterLocalOnly
+	filterDiffers
+	filterRemoteOnly
+	filterSynced
+)
+
+func (f filterMode) label() string {
+	switch f {
+	case filterAll:
+		return "all"
+	case filterLocalOnly:
+		return "local-only"
+	case filterDiffers:
+		return "differs"
+	case filterRemoteOnly:
+		return "remote-only"
+	case filterSynced:
+		return "synced"
+	default:
+		return "hide-synced"
+	}
+}
+
+func (f filterMode) next() filterMode {
+	order := []filterMode{filterHideSynced, filterAll, filterLocalOnly, filterDiffers, filterRemoteOnly, filterSynced}
+	for i, v := range order {
+		if v == f {
+			return order[(i+1)%len(order)]
+		}
+	}
+	return filterHideSynced
+}
+
+func (f filterMode) matches(s status) bool {
+	switch f {
+	case filterAll:
+		return true
+	case filterHideSynced:
+		return s != statusSynced
+	case filterLocalOnly:
+		return s == statusLocalOnly
+	case filterDiffers:
+		return s == statusDiffers
+	case filterRemoteOnly:
+		return s == statusRemoteOnly
+	case filterSynced:
+		return s == statusSynced
+	default:
+		return true
+	}
+}
+
+type screenMode int
+
+const (
+	modeHome screenMode = iota
+	modeList
+	modeModal
+	modeProgress
+	modeResult
+)
+
+// builtinRootCount is how many roots tab/shift+tab cycle between
+// (skills/config). Roots after that (e.g. the Projects mock) are
+// entered only from Home.
+const builtinRootCount = 2
+
+type actionKind int
+
+const (
+	actionPush actionKind = iota
+	actionPull
+)
+
+func (a actionKind) verb() string {
+	if a == actionPull {
+		return "Pull"
+	}
+	return "Push"
+}
+
+func (a actionKind) verbLower() string {
+	if a == actionPull {
+		return "pull"
+	}
+	return "push"
+}
+
+func (a actionKind) titlePhrase() string {
+	if a == actionPull {
+		return "Pull from"
+	}
+	return "Push to"
+}
+
+func (a actionKind) progressVerb() string {
+	if a == actionPull {
+		return "Pulling"
+	}
+	return "Pushing"
+}
+
+type tickMsg struct{}
+
+type homeLoadedMsg struct {
+	data HomeData
+	err  error
+}
+
+type planLoadedMsg struct {
+	rootIdx int
+	seq     int
+	entries []EntryDTO
+	err     error
+}
+
+type progressMsg struct {
+	seq int
+	dto ProgressDTO
+}
+
+type opDoneMsg struct {
+	seq       int
+	rootIdx   int
+	action    actionKind
+	result    OpResult
+	err       error
+	cancelled bool
+}
+
+type progressState struct {
+	action  actionKind
+	targets []*node
+	total   int
+	idx     int
+	done    int
+	failed  int
+	current string
+}
+
+type rootState struct {
+	cursor int
+	offset int
+	filter filterMode
+	search string
+}
+
+type listRoot struct {
+	name     string
+	prefix   string
+	tops     []*node
+	state    rootState
+	selected map[string]bool
+	loaded   bool
+	loading  bool
+	loadSeq  int
+}
+
+type Model struct {
+	backend Backend
+	roots   []*listRoot
+	rootIdx int
+	width   int
+	height  int
+
+	entries      []HomeEntry
+	homeCursor   int
+	homeLoaded   bool
+	homeConn     bool
+	homeUserName string
+	homeLastSync time.Time
+
+	mode       screenMode
+	action     actionKind
+	targets    []*node
+	prog       progressState
+	resultText string
+
+	searching bool
+	showDiff  bool
+	help      bool
+	statusMsg string
+
+	opSeq     int
+	opCancel  context.CancelFunc
+	progCh    chan ProgressDTO
+	opCmd     tea.Cmd
+	readerCmd tea.Cmd
+}
+
+var _ tea.Model = Model{}
+
+func New(backend Backend) Model {
+	return Model{
+		backend: backend,
+		mode:    modeHome,
+		width:   80,
+		height:  24,
+	}
+}
+
+func (m Model) Init() tea.Cmd {
+	if m.backend == nil {
+		return nil
+	}
+	b := m.backend
+	return func() tea.Msg {
+		data, err := b.Home(context.Background())
+		return homeLoadedMsg{data: data, err: err}
+	}
+}
+
+func (m Model) isMock() bool {
+	switch m.backend.(type) {
+	case MockBackend, *MockBackend:
+		return true
+	}
+	return false
+}
+
+func (m Model) root() *listRoot {
+	if len(m.roots) == 0 {
+		return nil
+	}
+	if m.rootIdx < 0 || m.rootIdx >= len(m.roots) {
+		return m.roots[0]
+	}
+	return m.roots[m.rootIdx]
+}
+
+func newListRoot(title string) *listRoot {
+	return &listRoot{
+		name:     strings.ToLower(title),
+		prefix:   title + "/",
+		state:    rootState{filter: filterHideSynced},
+		selected: make(map[string]bool),
+	}
+}
+
+func (m *Model) forcePlanCmd(idx int) tea.Cmd {
+	if m.backend == nil || idx < 0 || idx >= len(m.roots) {
+		return nil
+	}
+	r := m.roots[idx]
+	r.loading = true
+	r.loadSeq++
+	seq := r.loadSeq
+	b := m.backend
+	return func() tea.Msg {
+		entries, err := b.Plan(context.Background(), idx)
+		return planLoadedMsg{rootIdx: idx, seq: seq, entries: entries, err: err}
+	}
+}
+
+func (m *Model) ensurePlanCmd(idx int) tea.Cmd {
+	if idx < 0 || idx >= len(m.roots) {
+		return nil
+	}
+	r := m.roots[idx]
+	if r.loaded || r.loading {
+		return nil
+	}
+	return m.forcePlanCmd(idx)
+}
+
+func makeReaderCmd(ch chan ProgressDTO, seq int) tea.Cmd {
+	if ch == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		dto, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return progressMsg{seq: seq, dto: dto}
+	}
+}
+
+func buildTree(entries []EntryDTO) []*node {
+	var tops []*node
+	dirs := make(map[string]*node)
+	var dirOf func(path string) *node
+	dirOf = func(path string) *node {
+		if n, ok := dirs[path]; ok {
+			return n
+		}
+		parts := strings.Split(path, "/")
+		name := parts[len(parts)-1]
+		n := &node{name: name, isDir: true}
+		dirs[path] = n
+		if len(parts) == 1 {
+			tops = append(tops, n)
+		} else {
+			parent := dirOf(strings.Join(parts[:len(parts)-1], "/"))
+			parent.children = append(parent.children, n)
+		}
+		return n
+	}
+	for _, e := range entries {
+		parts := strings.Split(e.RelPath, "/")
+		f := &node{
+			name:          parts[len(parts)-1],
+			status:        e.Status,
+			localSize:     e.LocalSize,
+			remoteSize:    e.RemoteSize,
+			localHash:     e.LocalHash,
+			remoteHash:    e.RemoteHash,
+			remoteMissing: e.RemoteMissing,
+		}
+		if len(parts) == 1 {
+			tops = append(tops, f)
+		} else {
+			parent := dirOf(strings.Join(parts[:len(parts)-1], "/"))
+			parent.children = append(parent.children, f)
+		}
+	}
+	finalizeNodes(tops)
+	return tops
+}
+
+func (m *Model) applyHome(data HomeData) {
+	m.entries = data.Entries
+	m.homeLoaded = true
+	m.homeConn = data.Connected
+	m.homeUserName = data.UserName
+	m.homeLastSync = data.LastSync
+	maxIdx := -1
+	for _, e := range data.Entries {
+		if e.RootIndex > maxIdx {
+			maxIdx = e.RootIndex
+		}
+	}
+	if maxIdx >= 0 {
+		for len(m.roots) <= maxIdx {
+			m.roots = append(m.roots, nil)
+		}
+		for _, e := range data.Entries {
+			if e.RootIndex >= 0 && m.roots[e.RootIndex] == nil {
+				m.roots[e.RootIndex] = newListRoot(e.Title)
+			}
+		}
+	}
+	if m.homeCursor >= len(m.entries) {
+		m.homeCursor = len(m.entries) - 1
+	}
+	if m.homeCursor < 0 {
+		m.homeCursor = 0
+	}
+}
+
+func (m *Model) applyPlan(msg planLoadedMsg) {
+	if msg.rootIdx < 0 || msg.rootIdx >= len(m.roots) {
+		return
+	}
+	r := m.roots[msg.rootIdx]
+	if msg.seq != r.loadSeq {
+		return
+	}
+	r.loading = false
+	if msg.err != nil {
+		if msg.rootIdx == m.rootIdx {
+			m.statusMsg = msg.err.Error()
+		}
+		return
+	}
+	folded := make(map[string]bool)
+	var collectFolded func(n *node)
+	collectFolded = func(n *node) {
+		if n.isDir && n.folded {
+			folded[n.path] = true
+		}
+		for _, c := range n.children {
+			collectFolded(c)
+		}
+	}
+	for _, t := range r.tops {
+		collectFolded(t)
+	}
+	tops := buildTree(msg.entries)
+	if len(folded) > 0 {
+		var restore func(n *node)
+		restore = func(n *node) {
+			if n.isDir && folded[n.path] {
+				n.folded = true
+			}
+			for _, c := range n.children {
+				restore(c)
+			}
+		}
+		for _, t := range tops {
+			restore(t)
+		}
+	}
+	r.tops = tops
+	r.loaded = true
+	present := make(map[string]bool, len(msg.entries))
+	for _, e := range msg.entries {
+		present[e.RelPath] = true
+	}
+	for p := range r.selected {
+		if !present[p] {
+			delete(r.selected, p)
+		}
+	}
+	if msg.rootIdx == m.rootIdx {
+		m.adjustWindow()
+	}
+}
+
+func tickCmd() tea.Cmd {
+	return tea.Tick(90*time.Millisecond, func(time.Time) tea.Msg { return tickMsg{} })
+}
+
+func allFilesOf(tops []*node) []*node {
+	var out []*node
+	var walk func(n *node)
+	walk = func(n *node) {
+		if !n.isDir {
+			out = append(out, n)
+			return
+		}
+		for _, c := range n.children {
+			walk(c)
+		}
+	}
+	for _, t := range tops {
+		walk(t)
+	}
+	return out
+}
+
+func descendantFiles(n *node) []*node {
+	if n == nil {
+		return nil
+	}
+	if !n.isDir {
+		return []*node{n}
+	}
+	return allFilesOf(n.children)
+}
+
+func aggregate(n *node) (files []*node, counts [4]int, localSum, remoteSum, effSum int64) {
+	files = descendantFiles(n)
+	for _, f := range files {
+		counts[f.status]++
+		localSum += f.localSize
+		remoteSum += f.remoteSize
+		effSum += f.effectiveSize()
+	}
+	return files, counts, localSum, remoteSum, effSum
+}
+
+func mainStatus(counts [4]int) status {
+	best := statusSynced
+	bestN := -1
+	for _, s := range []status{statusDiffers, statusLocalOnly, statusRemoteOnly, statusSynced} {
+		if counts[s] > bestN {
+			bestN = counts[s]
+			best = s
+		}
+	}
+	return best
+}
+
+func (m Model) checkboxOf(n *node) string {
+	files := descendantFiles(n)
+	if len(files) == 0 {
+		return "[ ] "
+	}
+	sel := 0
+	root := m.root()
+	for _, f := range files {
+		if root != nil && root.selected[f.path] {
+			sel++
+		}
+	}
+	switch {
+	case sel == 0:
+		return "[ ] "
+	case sel == len(files):
+		return "[x] "
+	default:
+		return "[-] "
+	}
+}
+
+func (m Model) fileVisible(n *node) bool {
+	st := m.root().state
+	if !st.filter.matches(n.status) {
+		return false
+	}
+	if st.search == "" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(n.path), strings.ToLower(st.search))
+}
+
+func (m Model) subtreeHasVisible(n *node) bool {
+	for _, f := range descendantFiles(n) {
+		if m.fileVisible(f) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m Model) visibleNodes() []*node {
+	if len(m.roots) == 0 {
+		return nil
+	}
+	root := m.root()
+	var out []*node
+	var walk func(n *node)
+	walk = func(n *node) {
+		if n.isDir {
+			if !m.subtreeHasVisible(n) {
+				return
+			}
+			out = append(out, n)
+			if !n.folded {
+				for _, c := range n.children {
+					walk(c)
+				}
+			}
+			return
+		}
+		if m.fileVisible(n) {
+			out = append(out, n)
+		}
+	}
+	for _, t := range root.tops {
+		walk(t)
+	}
+	return out
+}
+
+func (m Model) currentNode() (*node, bool) {
+	vis := m.visibleNodes()
+	if len(vis) == 0 {
+		return nil, false
+	}
+	st := m.root().state
+	if st.cursor < 0 || st.cursor >= len(vis) {
+		return nil, false
+	}
+	return vis[st.cursor], true
+}
+
+func (m Model) selectedFiles() []*node {
+	if len(m.roots) == 0 {
+		return nil
+	}
+	root := m.root()
+	var out []*node
+	for _, f := range allFilesOf(root.tops) {
+		if root.selected[f.path] {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func (m Model) effectiveHeight() int {
+	if m.height <= 0 {
+		return 24
+	}
+	return m.height
+}
+
+func (m Model) effectiveWidth() int {
+	if m.width <= 0 {
+		return 80
+	}
+	if m.width < 24 {
+		return 24
+	}
+	return m.width
+}
+
+func (m Model) visibleHeight() int {
+	fixed := 7
+	if m.showDiff {
+		fixed += len(m.diffLines())
+	}
+	h := m.effectiveHeight() - fixed
+	if h < 1 {
+		h = 1
+	}
+	return h
+}
+
+func (m Model) adjustWindow() {
+	if len(m.roots) == 0 {
+		return
+	}
+	vis := m.visibleNodes()
+	st := &m.root().state
+	if len(vis) == 0 {
+		st.cursor = 0
+		st.offset = 0
+		return
+	}
+	if st.cursor < 0 {
+		st.cursor = 0
+	}
+	if st.cursor > len(vis)-1 {
+		st.cursor = len(vis) - 1
+	}
+	vh := m.visibleHeight()
+	if st.cursor < st.offset {
+		st.offset = st.cursor
+	}
+	if st.cursor >= st.offset+vh {
+		st.offset = st.cursor - vh + 1
+	}
+	maxOffset := len(vis) - vh
+	if maxOffset < 0 {
+		maxOffset = 0
+	}
+	if st.offset > maxOffset {
+		st.offset = maxOffset
+	}
+	if st.offset < 0 {
+		st.offset = 0
+	}
+}
+
+func (m Model) moveCursor(delta int) {
+	st := &m.root().state
+	st.cursor += delta
+	m.adjustWindow()
+}
+
+func (m Model) foldCurrent() {
+	n, ok := m.currentNode()
+	if !ok {
+		return
+	}
+	target := (*node)(nil)
+	if n.isDir && !n.folded {
+		target = n
+	} else if n.parent != nil {
+		target = n.parent
+	}
+	if target == nil {
+		return
+	}
+	target.folded = true
+	st := &m.root().state
+	for i, v := range m.visibleNodes() {
+		if v == target {
+			st.cursor = i
+			break
+		}
+	}
+	m.adjustWindow()
+}
+
+func (m Model) unfoldCurrent() {
+	n, ok := m.currentNode()
+	if !ok || !n.isDir {
+		return
+	}
+	n.folded = false
+	m.adjustWindow()
+}
+
+func (m Model) toggleSelectCurrent() {
+	n, ok := m.currentNode()
+	if !ok {
+		return
+	}
+	root := m.root()
+	if root == nil {
+		return
+	}
+	if root.selected == nil {
+		root.selected = make(map[string]bool)
+	}
+	if !n.isDir {
+		if root.selected[n.path] {
+			delete(root.selected, n.path)
+		} else {
+			root.selected[n.path] = true
+		}
+		return
+	}
+	files := descendantFiles(n)
+	all := len(files) > 0
+	for _, f := range files {
+		if !root.selected[f.path] {
+			all = false
+			break
+		}
+	}
+	for _, f := range files {
+		if all {
+			delete(root.selected, f.path)
+		} else {
+			root.selected[f.path] = true
+		}
+	}
+}
+
+func (m Model) selectAllVisible() {
+	root := m.root()
+	if root == nil {
+		return
+	}
+	if root.selected == nil {
+		root.selected = make(map[string]bool)
+	}
+	for _, n := range m.visibleNodes() {
+		if !n.isDir {
+			root.selected[n.path] = true
+		}
+	}
+}
+
+func (m Model) cycleFilter() {
+	st := &m.root().state
+	st.filter = st.filter.next()
+	st.cursor = 0
+	st.offset = 0
+	m.adjustWindow()
+}
+
+func (m Model) collectTargets(action actionKind) []*node {
+	var base []*node
+	if sel := m.selectedFiles(); len(sel) > 0 {
+		base = sel
+	} else if n, ok := m.currentNode(); ok {
+		base = descendantFiles(n)
+	}
+	var out []*node
+	for _, f := range base {
+		switch action {
+		case actionPush:
+			if f.status == statusLocalOnly || f.status == statusDiffers {
+				out = append(out, f)
+			}
+		case actionPull:
+			if f.status == statusRemoteOnly || f.status == statusDiffers {
+				out = append(out, f)
+			}
+		}
+	}
+	return out
+}
+
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		if msg.Width > 0 {
+			m.width = msg.Width
+		}
+		if msg.Height > 0 {
+			m.height = msg.Height
+		}
+		m.adjustWindow()
+		return m, nil
+	case homeLoadedMsg:
+		if msg.err != nil {
+			m.statusMsg = msg.err.Error()
+			return m, nil
+		}
+		m.applyHome(msg.data)
+		return m, nil
+	case planLoadedMsg:
+		m.applyPlan(msg)
+		return m, nil
+	case progressMsg:
+		if m.mode != modeProgress || msg.seq != m.opSeq {
+			return m, nil
+		}
+		d := msg.dto
+		if d.Total > 0 {
+			m.prog.total = d.Total
+		}
+		m.prog.failed = d.Failed
+		m.prog.done = d.Done - d.Failed
+		if m.prog.done < 0 {
+			m.prog.done = 0
+		}
+		if d.RelPath != "" {
+			m.prog.current = d.RelPath
+		}
+		if m.progCh != nil {
+			rc := makeReaderCmd(m.progCh, msg.seq)
+			m.readerCmd = rc
+			return m, rc
+		}
+		return m, nil
+	case opDoneMsg:
+		if msg.seq != m.opSeq {
+			return m, nil
+		}
+		m.opCancel = nil
+		m.progCh = nil
+		m.opCmd = nil
+		m.readerCmd = nil
+		m.mode = modeList
+		m.prog.current = ""
+		m.targets = nil
+		m.resultText = ""
+		switch {
+		case msg.cancelled:
+			m.statusMsg = fmt.Sprintf("%s cancelled: done %d, failed %d", msg.action.verbLower(), msg.result.Uploaded+msg.result.Downloaded, msg.result.Failed)
+		case msg.err != nil:
+			m.statusMsg = msg.err.Error()
+		case msg.action == actionPull:
+			m.statusMsg = fmt.Sprintf("pull done: downloaded %d, failed %d", msg.result.Downloaded, msg.result.Failed)
+		default:
+			m.statusMsg = fmt.Sprintf("push done: uploaded %d, failed %d", msg.result.Uploaded, msg.result.Failed)
+		}
+		return m, m.forcePlanCmd(msg.rootIdx)
+	case tickMsg:
+		if m.mode != modeProgress {
+			return m, nil
+		}
+		if m.prog.idx >= m.prog.total || m.prog.total == 0 {
+			m.mode = modeResult
+			m.prog.current = ""
+			m.resultText = fmt.Sprintf("%s done: done %d, failed %d (mock)", m.prog.action.verbLower(), m.prog.done, m.prog.failed)
+			return m, nil
+		}
+		f := m.prog.targets[m.prog.idx]
+		m.prog.idx++
+		if strings.Contains(f.name, "lottie") {
+			m.prog.failed++
+		} else {
+			m.prog.done++
+		}
+		if m.prog.idx < m.prog.total {
+			m.prog.current = m.prog.targets[m.prog.idx].path
+			return m, tickCmd()
+		}
+		m.mode = modeResult
+		m.prog.current = ""
+		m.resultText = fmt.Sprintf("%s done: done %d, failed %d (mock)", m.prog.action.verbLower(), m.prog.done, m.prog.failed)
+		return m, nil
+	case tea.KeyPressMsg:
+		return m.updateKey(msg)
+	}
+	return m, nil
+}
+
+// startOpCmd wires the real push/pull: one Cmd runs the backend operation
+// and converts its progress callbacks onto a buffered channel, a second
+// Cmd reads one event at a time and feeds it back through Update. It is
+// only called for non-mock backends.
+func (m *Model) startOpCmd() tea.Cmd {
+	paths := make([]string, len(m.targets))
+	for i, t := range m.targets {
+		paths[i] = t.path
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	bufSize := 256
+	if len(paths)+16 > bufSize {
+		bufSize = len(paths) + 16
+	}
+	ch := make(chan ProgressDTO, bufSize)
+	m.opSeq++
+	seq := m.opSeq
+	m.opCancel = cancel
+	m.progCh = ch
+	rootIdx := m.rootIdx
+	action := m.action
+	b := m.backend
+	opCmd := func() tea.Msg {
+		defer cancel()
+		defer close(ch)
+		var res OpResult
+		var err error
+		cb := func(d ProgressDTO) { ch <- d }
+		if action == actionPull {
+			res, err = b.Pull(ctx, rootIdx, paths, cb)
+		} else {
+			res, err = b.Push(ctx, rootIdx, paths, cb)
+		}
+		return opDoneMsg{seq: seq, rootIdx: rootIdx, action: action, result: res, err: err, cancelled: ctx.Err() != nil}
+	}
+	reader := makeReaderCmd(ch, seq)
+	m.opCmd = opCmd
+	m.readerCmd = reader
+	return tea.Batch(reader, opCmd)
+}
+
+func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
+	if m.searching && m.mode == modeList {
+		st := &m.root().state
+		switch key {
+		case "ctrl+c":
+			return m, tea.Quit
+		case "esc":
+			m.searching = false
+			st.search = ""
+			m.statusMsg = ""
+			m.adjustWindow()
+			return m, nil
+		case "enter":
+			m.searching = false
+			return m, nil
+		case "backspace":
+			r := []rune(st.search)
+			if len(r) > 0 {
+				st.search = string(r[:len(r)-1])
+			}
+			m.adjustWindow()
+			return m, nil
+		default:
+			txt := msg.Text
+			if txt == "" {
+				if key == "space" {
+					txt = " "
+				} else if utf8.RuneCountInString(key) == 1 {
+					txt = key
+				}
+			}
+			if txt != "" {
+				st.search += txt
+				m.adjustWindow()
+			}
+			return m, nil
+		}
+	}
+
+	if key == "ctrl+c" {
+		if m.opCancel != nil {
+			m.opCancel()
+		}
+		return m, tea.Quit
+	}
+
+	if m.mode == modeHome {
+		switch key {
+		case "q":
+			return m, tea.Quit
+		case "j", "down":
+			m.statusMsg = ""
+			if m.homeCursor < len(m.entries)-1 {
+				m.homeCursor++
+			}
+		case "k", "up":
+			m.statusMsg = ""
+			if m.homeCursor > 0 {
+				m.homeCursor--
+			}
+		case "enter":
+			if len(m.entries) == 0 || m.homeCursor < 0 || m.homeCursor >= len(m.entries) {
+				return m, nil
+			}
+			entry := m.entries[m.homeCursor]
+			if entry.RootIndex < 0 || entry.RootIndex >= len(m.roots) {
+				reason := strings.TrimSuffix(entry.DisabledReason, " — cannot open")
+				if reason == "" {
+					reason = "unavailable"
+				}
+				m.statusMsg = "Cannot open: " + reason
+				return m, nil
+			}
+			m.rootIdx = entry.RootIndex
+			m.mode = modeList
+			m.searching = false
+			m.help = false
+			m.showDiff = false
+			m.statusMsg = ""
+			m.adjustWindow()
+			return m, m.ensurePlanCmd(entry.RootIndex)
+		}
+		return m, nil
+	}
+
+	switch m.mode {
+	case modeModal:
+		switch key {
+		case "q":
+			return m, tea.Quit
+		case "esc":
+			m.mode = modeList
+			return m, nil
+		case "enter":
+			m.mode = modeProgress
+			m.prog = progressState{action: m.action, targets: m.targets, total: len(m.targets)}
+			if m.prog.total > 0 {
+				m.prog.current = m.targets[0].path
+			}
+			if m.isMock() || m.backend == nil {
+				return m, tickCmd()
+			}
+			return m, m.startOpCmd()
+		}
+		return m, nil
+	case modeProgress:
+		switch key {
+		case "q":
+			if m.opCancel != nil {
+				m.opCancel()
+			}
+			return m, tea.Quit
+		case "esc":
+			if m.isMock() {
+				m.mode = modeResult
+				m.prog.current = ""
+				m.resultText = fmt.Sprintf("%s stopped: done %d, failed %d (mock)", m.prog.action.verbLower(), m.prog.done, m.prog.failed)
+				return m, nil
+			}
+			if m.opCancel != nil {
+				m.opCancel()
+			}
+			return m, nil
+		}
+		return m, nil
+	case modeResult:
+		if key == "q" {
+			return m, tea.Quit
+		}
+		m.mode = modeList
+		m.resultText = ""
+		m.targets = nil
+		return m, nil
+	}
+
+	if m.help {
+		if key == "q" {
+			return m, tea.Quit
+		}
+		m.help = false
+		return m, nil
+	}
+
+	if key != "r" {
+		m.statusMsg = ""
+	}
+
+	var outCmd tea.Cmd
+	switch key {
+	case "q":
+		return m, tea.Quit
+	case "tab":
+		if m.rootIdx >= builtinRootCount {
+			m.rootIdx = 0
+		} else if builtinRootCount > 0 {
+			m.rootIdx = (m.rootIdx + 1) % builtinRootCount
+		}
+		m.searching = false
+		m.help = false
+		m.mode = modeList
+		m.showDiff = false
+		m.adjustWindow()
+		outCmd = m.ensurePlanCmd(m.rootIdx)
+	case "shift+tab":
+		if m.rootIdx >= builtinRootCount {
+			m.rootIdx = builtinRootCount - 1
+		} else if builtinRootCount > 0 {
+			m.rootIdx = (m.rootIdx - 1 + builtinRootCount) % builtinRootCount
+		}
+		m.searching = false
+		m.help = false
+		m.mode = modeList
+		m.showDiff = false
+		m.adjustWindow()
+		outCmd = m.ensurePlanCmd(m.rootIdx)
+	case "j", "down":
+		m.moveCursor(1)
+	case "k", "up":
+		m.moveCursor(-1)
+	case "h":
+		m.foldCurrent()
+	case "l":
+		m.unfoldCurrent()
+	case "space", " ":
+		m.toggleSelectCurrent()
+	case "a":
+		m.selectAllVisible()
+	case "/":
+		m.searching = true
+	case "f":
+		m.cycleFilter()
+	case "d":
+		m.showDiff = !m.showDiff
+		m.adjustWindow()
+	case "r":
+		if m.isMock() {
+			m.statusMsg = "refreshed (mock)"
+		} else {
+			m.statusMsg = ""
+			outCmd = m.forcePlanCmd(m.rootIdx)
+		}
+	case "p":
+		m.action = actionPush
+		m.targets = m.collectTargets(actionPush)
+		if len(m.targets) == 0 {
+			m.statusMsg = "nothing to push"
+			return m, nil
+		}
+		m.mode = modeModal
+	case "P", "shift+p":
+		m.action = actionPull
+		m.targets = m.collectTargets(actionPull)
+		if len(m.targets) == 0 {
+			m.statusMsg = "nothing to pull"
+			return m, nil
+		}
+		m.mode = modeModal
+	case "?":
+		m.help = true
+	case "esc":
+		st := &m.root().state
+		if st.search != "" {
+			st.search = ""
+			m.adjustWindow()
+		} else if m.showDiff {
+			m.showDiff = false
+			m.adjustWindow()
+		} else {
+			m.mode = modeHome
+			m.searching = false
+			m.help = false
+			m.statusMsg = ""
+		}
+	}
+	return m, outCmd
+}
+
+func (m Model) View() tea.View {
+	v := tea.NewView(m.render())
+	v.AltScreen = true
+	return v
+}
+
+func runeLen(s string) int { return utf8.RuneCountInString(s) }
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	if max == 1 {
+		return "…"
+	}
+	return string(r[:max-1]) + "…"
+}
+
+func formatSize(b int64) string {
+	switch {
+	case b < 1024:
+		return fmt.Sprintf("%d B", b)
+	case b < 1024*1024:
+		return fmt.Sprintf("%.1f KB", float64(b)/1024)
+	default:
+		return fmt.Sprintf("%.1f MB", float64(b)/(1024*1024))
+	}
+}
+
+func (m Model) headerLine() string {
+	root := m.root()
+	leftPlain := fmt.Sprintf("storage-cf   %s -> %s", root.name, root.prefix)
+	rightPlain := "[tab] root"
+	w := m.effectiveWidth()
+	if runeLen(leftPlain)+1+runeLen(rightPlain) > w {
+		return truncateRunes(leftPlain, w)
+	}
+	pad := w - runeLen(leftPlain) - runeLen(rightPlain)
+	return styleBold.Render(leftPlain) + strings.Repeat(" ", pad) + styleGray.Render(rightPlain)
+}
+
+func (m Model) summaryLine() string {
+	var counts [4]int
+	for _, f := range allFilesOf(m.root().tops) {
+		counts[f.status]++
+	}
+	plain := fmt.Sprintf("+ local %d    ~ differs %d    - remote %d    = synced %d",
+		counts[statusLocalOnly], counts[statusDiffers], counts[statusRemoteOnly], counts[statusSynced])
+	w := m.effectiveWidth()
+	if runeLen(plain) > w {
+		return truncateRunes(plain, w)
+	}
+	return strings.Join([]string{
+		styleGreen.Render(fmt.Sprintf("+ local %d", counts[statusLocalOnly])),
+		styleYellow.Render(fmt.Sprintf("~ differs %d", counts[statusDiffers])),
+		styleBlue.Render(fmt.Sprintf("- remote %d", counts[statusRemoteOnly])),
+		styleGray.Render(fmt.Sprintf("= synced %d", counts[statusSynced])),
+	}, "    ")
+}
+
+func (m Model) separatorLine() string {
+	return strings.Repeat("─", m.effectiveWidth())
+}
+
+func (m Model) rowLine(globalIdx int, n *node) string {
+	w := m.effectiveWidth()
+	prefix := "  "
+	if globalIdx == m.root().state.cursor {
+		prefix = " >"
+	}
+	indent := strings.Repeat("  ", n.depth)
+	foldIcon := "  "
+	nameDisp := n.name
+	var rightPlain, rightStyled, symStr string
+	if n.isDir {
+		nameDisp = n.name + "/"
+		if n.folded {
+			foldIcon = "▸ "
+		} else {
+			foldIcon = "▾ "
+		}
+		files, counts, _, _, effSum := aggregate(n)
+		ms := mainStatus(counts)
+		symStr = ""
+		rightPlain = fmt.Sprintf("%s %d · %s", ms.symbol(), len(files), formatSize(effSum))
+		rightStyled = ms.style().Render(ms.symbol()) + fmt.Sprintf(" %d · %s", len(files), formatSize(effSum))
+	} else {
+		symStr = n.status.symbol() + " "
+		rightPlain = formatSize(n.effectiveSize())
+		rightStyled = styleGray.Render(rightPlain)
+	}
+	checkbox := m.checkboxOf(n)
+	nameStyled := nameDisp
+	if globalIdx == m.root().state.cursor {
+		nameStyled = styleBold.Render(nameDisp)
+	}
+	var b strings.Builder
+	b.WriteString(prefix)
+	b.WriteString(indent)
+	b.WriteString(foldIcon)
+	b.WriteString(checkbox)
+	if !n.isDir {
+		b.WriteString(n.status.coloredSymbol())
+		b.WriteString(" ")
+	}
+	b.WriteString(nameStyled)
+
+	leftPlainLen := runeLen(prefix + indent + foldIcon + checkbox + symStr + nameDisp)
+	rightLen := runeLen(rightPlain)
+	if leftPlainLen+1+rightLen > w {
+		plainLeft := prefix + indent + foldIcon + checkbox + symStr + nameDisp
+		avail := w - rightLen - 1
+		if avail < 1 {
+			return truncateRunes(plainLeft, w)
+		}
+		return truncateRunes(plainLeft, avail) + " " + rightPlain
+	}
+	pad := w - leftPlainLen - rightLen
+	return b.String() + strings.Repeat(" ", pad) + rightStyled
+}
+
+func hashOrDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func sizeOrDash(b int64) string {
+	if b == 0 {
+		return "-"
+	}
+	return formatSize(b)
+}
+
+func (m Model) diffLines() []string {
+	n, ok := m.currentNode()
+	if !ok {
+		return []string{"diff: (no files)"}
+	}
+	if n.isDir {
+		files, counts, localSum, remoteSum, _ := aggregate(n)
+		pushN := counts[statusLocalOnly] + counts[statusDiffers]
+		pullN := counts[statusRemoteOnly] + counts[statusDiffers]
+		return []string{
+			fmt.Sprintf("diff: %s/  (folder)", n.path),
+			fmt.Sprintf("  files %d   + %d  ~ %d  - %d  = %d", len(files), counts[statusLocalOnly], counts[statusDiffers], counts[statusRemoteOnly], counts[statusSynced]),
+			fmt.Sprintf("  local : %s   remote: %s", formatSize(localSum), formatSize(remoteSum)),
+			fmt.Sprintf("  push: %d file(s)   pull: %d file(s)", pushN, pullN),
+		}
+	}
+	var act string
+	switch n.status {
+	case statusSynced:
+		act = "  push: no change   pull: no change"
+	case statusLocalOnly:
+		act = "  push: upload new   pull: no change"
+	case statusRemoteOnly:
+		act = "  push: no change   pull: download new"
+	case statusDiffers:
+		act = "  push: overwrite remote   pull: overwrite local"
+	}
+	return []string{
+		fmt.Sprintf("diff: %s  %s", n.path, n.status.coloredSymbol()+" "+n.status.label()),
+		fmt.Sprintf("  local : %s  %s", sizeOrDash(n.localSize), hashOrDash(n.localHash)),
+		fmt.Sprintf("  remote: %s  %s", sizeOrDash(n.remoteSize), hashOrDash(n.remoteHash)),
+		act,
+	}
+}
+
+func (m Model) statusLine(visLen int) string {
+	root := m.root()
+	st := root.state
+	sel := m.selectedFiles()
+	var selSize int64
+	for _, f := range sel {
+		selSize += f.effectiveSize()
+	}
+	left := fmt.Sprintf("%d selected (%s)  filter:%s", len(sel), formatSize(selSize), st.filter.label())
+	if st.search != "" {
+		left += fmt.Sprintf("  /%s", st.search)
+	}
+	if m.searching {
+		left += " (searching)"
+	}
+	if m.statusMsg != "" {
+		left += "  " + m.statusMsg
+	}
+	pos := 0
+	if visLen > 0 {
+		pos = st.cursor + 1
+	}
+	right := fmt.Sprintf("%d / %d", pos, visLen)
+	w := m.effectiveWidth()
+	if runeLen(left)+1+runeLen(right) > w {
+		avail := w - runeLen(right) - 1
+		if avail > 3 {
+			return truncateRunes(left, avail) + " " + styleGray.Render(right)
+		}
+		return truncateRunes(left, w)
+	}
+	pad := w - runeLen(left) - runeLen(right)
+	return left + strings.Repeat(" ", pad) + styleGray.Render(right)
+}
+
+func (m Model) listRender() string {
+	w := m.effectiveWidth()
+	vis := m.visibleNodes()
+	lines := []string{
+		m.headerLine(),
+		m.summaryLine(),
+		m.separatorLine(),
+	}
+	if len(vis) == 0 {
+		lines = append(lines, "  (no files match)")
+	} else {
+		vh := m.visibleHeight()
+		start := m.root().state.offset
+		if start < 0 {
+			start = 0
+		}
+		if start > len(vis)-1 {
+			start = len(vis) - 1
+		}
+		end := start + vh
+		if end > len(vis) {
+			end = len(vis)
+		}
+		for i := start; i < end; i++ {
+			lines = append(lines, m.rowLine(i, vis[i]))
+		}
+	}
+	if m.showDiff {
+		lines = append(lines, m.diffLines()...)
+	}
+	lines = append(lines, m.separatorLine())
+	lines = append(lines, m.statusLine(len(vis)))
+	lines = append(lines, truncateRunes("j/k move  h/l fold  space select  a all  / search  f filter", w))
+	lines = append(lines, truncateRunes("p push    P pull    d diff        r refresh        ? help   q quit", w))
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) modalCounts() (newN int, newSize int64, overN int, overSize int64) {
+	for _, f := range m.targets {
+		size := f.localSize
+		if m.action == actionPull {
+			size = f.remoteSize
+		}
+		if f.status == statusDiffers {
+			overN++
+			overSize += size
+		} else if m.action == actionPush && f.status == statusLocalOnly {
+			newN++
+			newSize += size
+		} else if m.action == actionPull && f.status == statusRemoteOnly {
+			newN++
+			newSize += size
+		}
+	}
+	return newN, newSize, overN, overSize
+}
+
+func (m Model) modalRender() string {
+	w := m.effectiveWidth()
+	root := m.root()
+	newN, newSize, overN, overSize := m.modalCounts()
+	title := fmt.Sprintf("%s %s", m.action.titlePhrase(), root.prefix)
+	bodyNew := fmt.Sprintf("  %d new (%s)", newN, formatSize(newSize))
+	bodyOver := fmt.Sprintf("  %d overwrite (%s)", overN, formatSize(overSize))
+	bodyDel := "  0 delete"
+	bodyFoot := fmt.Sprintf("  [enter] %s   [esc] cancel", m.action.verbLower())
+
+	innerW := 44
+	totalW := 46
+	if w < totalW {
+		totalW = w
+		if totalW < 20 {
+			totalW = 20
+		}
+		innerW = totalW - 2
+	}
+	titleDisp := truncateRunes(title, innerW-5)
+	if titleDisp == "" {
+		titleDisp = title
+	}
+	dashes := innerW - runeLen(titleDisp) - 3
+	if dashes < 0 {
+		dashes = 0
+	}
+	leftPad := 0
+	if w > totalW {
+		leftPad = (w - totalW) / 2
+	}
+	pad := strings.Repeat(" ", leftPad)
+	top := pad + "┌─ " + styleBold.Render(titleDisp) + " " + strings.Repeat("─", dashes) + "┐"
+	boxLine := func(plain, styled string) string {
+		if styled == "" {
+			styled = plain
+		}
+		plainDisp := truncateRunes(plain, innerW)
+		spaces := innerW - runeLen(plainDisp)
+		if spaces < 0 {
+			spaces = 0
+		}
+		return pad + "│" + styled + strings.Repeat(" ", spaces) + "│"
+	}
+	bottom := pad + "└" + strings.Repeat("─", innerW) + "┘"
+	lines := []string{
+		m.headerLine(),
+		"",
+		top,
+		boxLine(bodyNew, ""),
+		boxLine(bodyOver, styleRed.Render(bodyOver)),
+		boxLine(bodyDel, ""),
+		boxLine(bodyFoot, ""),
+		bottom,
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) progressRender() string {
+	w := m.effectiveWidth()
+	processed := m.prog.done + m.prog.failed
+	filled := 0
+	if m.prog.total > 0 {
+		filled = processed * 16 / m.prog.total
+	}
+	if filled > 16 {
+		filled = 16
+	}
+	bar := strings.Repeat("#", filled) + strings.Repeat("-", 16-filled)
+	failedText := fmt.Sprintf("%d failed", m.prog.failed)
+	if m.prog.failed > 0 {
+		failedText = styleRed.Render(failedText)
+	}
+	current := m.prog.current
+	if current == "" {
+		current = "(done)"
+	}
+	lines := []string{
+		m.headerLine(),
+		"",
+		fmt.Sprintf("%s  [%s]  %d/%d   %s", m.prog.action.progressVerb(), bar, processed, m.prog.total, failedText),
+		truncateRunes("  "+current, w),
+		"",
+		"[esc] stop",
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) resultRender() string {
+	w := m.effectiveWidth()
+	return strings.Join([]string{
+		m.headerLine(),
+		"",
+		truncateRunes(m.resultText, w),
+		"",
+		"any other key: back to list   q: quit",
+	}, "\n")
+}
+
+func (m Model) refreshHelpLine() string {
+	if m.isMock() {
+		return "r              refresh (mock)"
+	}
+	return "r              refresh"
+}
+
+func (m Model) helpRender() string {
+	lines := []string{
+		m.headerLine(),
+		"",
+		styleBold.Render("Help"),
+		"j/k, arrows    move",
+		"h / l          fold / unfold",
+		"space          select row (folder: all descendants)",
+		"a              select all visible",
+		"tab/shift+tab  switch root",
+		"/              search (esc clears, enter keeps)",
+		"f              cycle filter",
+		"d              diff pane",
+		m.refreshHelpLine(),
+		"p / P          push / pull",
+		"?              help",
+		"q / ctrl+c     quit",
+		"",
+		styleGreen.Render("+") + " local-only    " + styleYellow.Render("~") + " differs",
+		styleBlue.Render("-") + " remote-only   " + styleGray.Render("=") + " synced",
+		"[x] selected   [-] partial   [ ] none",
+		"",
+		"[esc] close   q quit",
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) homeEntryLine(idx int, e HomeEntry, titleCol int, w int) string {
+	prefix := "  "
+	if idx == m.homeCursor {
+		prefix = "> "
+	}
+	path := e.DisplayPath
+	if strings.TrimSpace(path) == "" {
+		path = "(no path set)"
+	}
+	disabled := e.RootIndex < 0
+	suffix := ""
+	if disabled {
+		suffix = " (unavailable)"
+	}
+	pad := titleCol - runeLen(e.Title)
+	if pad < 0 {
+		pad = 0
+	}
+	titlePadded := e.Title + strings.Repeat(" ", pad)
+	plain := prefix + titlePadded + path + suffix
+	if runeLen(plain) > w {
+		return truncateRunes(plain, w)
+	}
+	if disabled {
+		return styleGray.Render(plain)
+	}
+	titleStyled := styleBold.Render(titlePadded)
+	pathStyled := styleGray.Render(path)
+	if idx == m.homeCursor {
+		titleStyled = styleMenuCursor.Render(titlePadded)
+		pathStyled = path
+	}
+	return prefix + titleStyled + pathStyled + suffix
+}
+
+func (m Model) homeHeaderLines(w int) []string {
+	left := "storage-cf"
+	label := "R2 disconnected"
+	st := styleRed
+	if m.homeConn {
+		label = "R2 connected"
+		if m.isMock() {
+			label += " (mock)"
+		}
+		st = styleGreen
+	}
+	right := "* " + label
+	if runeLen(left)+1+runeLen(right) <= w {
+		pad := w - runeLen(left) - runeLen(right)
+		return []string{styleBold.Render(left) + strings.Repeat(" ", pad) + st.Render(right)}
+	}
+	lines := []string{styleBold.Render(truncateRunes(left, w))}
+	if runeLen(right) > w {
+		lines = append(lines, st.Render(truncateRunes(right, w)))
+	} else {
+		lines = append(lines, strings.Repeat(" ", w-runeLen(right))+st.Render(right))
+	}
+	return lines
+}
+
+func (m Model) lastSyncText() string {
+	if m.homeLastSync.IsZero() {
+		return "Last sync unknown"
+	}
+	d := time.Since(m.homeLastSync)
+	switch {
+	case d < time.Minute:
+		return "Last sync just now"
+	case d < time.Hour:
+		n := int(d / time.Minute)
+		if n == 1 {
+			return "Last sync 1 minute ago"
+		}
+		return fmt.Sprintf("Last sync %d minutes ago", n)
+	case d < 24*time.Hour:
+		n := int(d / time.Hour)
+		if n == 1 {
+			return "Last sync 1 hour ago"
+		}
+		return fmt.Sprintf("Last sync %d hours ago", n)
+	default:
+		n := int(d / (24 * time.Hour))
+		if n == 1 {
+			return "Last sync 1 day ago"
+		}
+		return fmt.Sprintf("Last sync %d days ago", n)
+	}
+}
+
+func (m Model) homeRender() string {
+	w := m.effectiveWidth()
+	lines := m.homeHeaderLines(w)
+	welcome := fmt.Sprintf("Welcome back, %s. %s", m.homeUserName, m.lastSyncText())
+	lines = append(lines, truncateRunes(welcome, w))
+	lines = append(lines, "")
+	titleCol := 0
+	for _, e := range m.entries {
+		if n := runeLen(e.Title); n > titleCol {
+			titleCol = n
+		}
+	}
+	titleCol += 3
+	for i, e := range m.entries {
+		lines = append(lines, m.homeEntryLine(i, e, titleCol, w))
+	}
+	var warnLines []string
+	for _, e := range m.entries {
+		text := ""
+		st := styleYellow
+		if e.DisabledReason != "" {
+			text = e.DisabledReason
+			st = styleRed
+		} else if e.Note != "" {
+			text = e.Note
+		}
+		if text == "" {
+			continue
+		}
+		plain := "▲ " + e.Title + ": " + text
+		if runeLen(plain) > w {
+			plain = truncateRunes(plain, w)
+			warnLines = append(warnLines, plain)
+			continue
+		}
+		warnLines = append(warnLines, st.Render(plain))
+	}
+	if len(warnLines) > 0 {
+		lines = append(lines, "")
+		lines = append(lines, warnLines...)
+	}
+	if m.statusMsg != "" {
+		lines = append(lines, truncateRunes(m.statusMsg, w))
+	}
+	lines = append(lines, m.separatorLine())
+	lines = append(lines, truncateRunes("j/k move  enter open  q quit", w))
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) render() string {
+	switch m.mode {
+	case modeHome:
+		return m.homeRender()
+	case modeModal:
+		return m.modalRender()
+	case modeProgress:
+		return m.progressRender()
+	case modeResult:
+		return m.resultRender()
+	}
+	if m.help {
+		return m.helpRender()
+	}
+	return m.listRender()
+}

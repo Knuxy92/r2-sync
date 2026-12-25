@@ -1,0 +1,182 @@
+package tuishell
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// EntryDTO is one file in a root plan, as seen by the shell. Status uses
+// the shell's own status type; the exported Status* constants let the
+// real backend fill it without importing engine types.
+type EntryDTO struct {
+	RelPath       string
+	Status        status
+	LocalSize     int64
+	RemoteSize    int64
+	RemoteMissing bool
+	LocalHash     string
+	RemoteHash    string
+}
+
+// HomeEntry is one row on the Home screen. RootIndex is the backend root
+// index for enabled entries and -1 for disabled ones; DisabledReason and
+// Note carry the warning text shown under the menu.
+type HomeEntry struct {
+	Title          string
+	DisplayPath    string
+	DisabledReason string
+	Note           string
+	RootIndex      int
+}
+
+// HomeData is everything the Home screen needs.
+type HomeData struct {
+	Connected bool
+	UserName  string
+	LastSync  time.Time
+	Entries   []HomeEntry
+}
+
+// ProgressDTO reports one finished file during push/pull. Done and Failed
+// are cumulative counts including this file; Total is the actionable
+// count computed at the start. Err is empty on success.
+type ProgressDTO struct {
+	RelPath string
+	Done    int
+	Total   int
+	Failed  int
+	Err     string
+}
+
+// OpResult summarizes a finished push/pull operation.
+type OpResult struct {
+	Uploaded    int
+	Downloaded  int
+	Failed      int
+	FailedPaths []string
+}
+
+// Backend is the data seam between the shell and the sync engine. The
+// shell never imports engine/config/remote packages.
+type Backend interface {
+	Home(ctx context.Context) (HomeData, error)
+	Plan(ctx context.Context, rootIndex int) ([]EntryDTO, error)
+	Push(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error)
+	Pull(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error)
+}
+
+// MockBackend serves the original mock dataset through the Backend seam
+// so cmd/tui-preview and the shell tests render exactly the approved
+// mock screens. Its Push/Pull are only placeholders: the shell drives
+// mock progress through its own ticker instead.
+type MockBackend struct{}
+
+var _ Backend = MockBackend{}
+
+func (MockBackend) Home(ctx context.Context) (HomeData, error) {
+	if err := ctx.Err(); err != nil {
+		return HomeData{}, err
+	}
+	return HomeData{
+		Connected: true,
+		UserName:  "Knuxy92",
+		LastSync:  time.Now().Add(-2 * time.Hour),
+		Entries: []HomeEntry{
+			{Title: "Skills", DisplayPath: "~/.agents/skills", RootIndex: 0},
+			{Title: "Config", DisplayPath: "~/.config/opencode", RootIndex: 1},
+			{Title: "Projects", DisplayPath: "~/Projects", RootIndex: 2, Note: "pullPath not set — using ~/Projects"},
+			{Title: "SecretBox", DisplayPath: "(no path set)", RootIndex: -1, DisabledReason: "PathTarget not set — cannot open"},
+		},
+	}, nil
+}
+
+func mockTopsFor(rootIndex int) ([]*node, error) {
+	switch rootIndex {
+	case 0:
+		return buildSkillsMock(), nil
+	case 1:
+		return buildConfigMock(), nil
+	case 2:
+		return buildProjectsMock(), nil
+	default:
+		return nil, fmt.Errorf("mock: unknown root %d", rootIndex)
+	}
+}
+
+func (MockBackend) Plan(ctx context.Context, rootIndex int) ([]EntryDTO, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	tops, err := mockTopsFor(rootIndex)
+	if err != nil {
+		return nil, err
+	}
+	var out []EntryDTO
+	for _, f := range allFilesOf(tops) {
+		out = append(out, EntryDTO{
+			RelPath:    f.path,
+			Status:     f.status,
+			LocalSize:  f.localSize,
+			RemoteSize: f.remoteSize,
+			LocalHash:  f.localHash,
+			RemoteHash: f.remoteHash,
+		})
+	}
+	return out, nil
+}
+
+func (b MockBackend) Push(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error) {
+	return b.runMockOp(ctx, rootIndex, paths, onProgress, actionPush)
+}
+
+func (b MockBackend) Pull(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error) {
+	return b.runMockOp(ctx, rootIndex, paths, onProgress, actionPull)
+}
+
+func (b MockBackend) runMockOp(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO), action actionKind) (OpResult, error) {
+	plan, err := b.Plan(ctx, rootIndex)
+	if err != nil {
+		return OpResult{}, err
+	}
+	want := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		want[p] = true
+	}
+	var targets []EntryDTO
+	for _, e := range plan {
+		if !want[e.RelPath] {
+			continue
+		}
+		if action == actionPush && e.Status != statusLocalOnly && e.Status != statusDiffers {
+			continue
+		}
+		if action == actionPull && e.Status != statusRemoteOnly && e.Status != statusDiffers {
+			continue
+		}
+		targets = append(targets, e)
+	}
+	var res OpResult
+	for i, e := range targets {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		dto := ProgressDTO{RelPath: e.RelPath, Total: len(targets)}
+		if strings.Contains(e.RelPath, "lottie") {
+			res.Failed++
+			res.FailedPaths = append(res.FailedPaths, e.RelPath)
+			dto.Err = "mock upload failed"
+		} else if action == actionPush {
+			res.Uploaded++
+		} else {
+			res.Downloaded++
+		}
+		dto.Done = i + 1
+		dto.Failed = res.Failed
+		if onProgress != nil {
+			onProgress(dto)
+		}
+	}
+	return res, nil
+}

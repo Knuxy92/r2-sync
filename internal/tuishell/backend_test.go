@@ -1,0 +1,393 @@
+package tuishell
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeBackend is a test Backend with canned Home/Plan data. Push/Pull
+// record the paths they receive and emit one ProgressDTO per path; when
+// block is set, Push waits for ctx cancellation instead.
+type fakeBackend struct {
+	mu        sync.Mutex
+	home      HomeData
+	planFn    func(call int, rootIndex int) ([]EntryDTO, error)
+	planCalls int
+	pushPaths []string
+	pullPaths []string
+	block     bool
+	started   chan struct{}
+	startOnce sync.Once
+}
+
+func newFakeBackend() *fakeBackend {
+	return &fakeBackend{
+		home: HomeData{
+			Connected: true,
+			UserName:  "Tester",
+			Entries: []HomeEntry{
+				{Title: "Skills", DisplayPath: "~/.agents/skills", RootIndex: 0},
+			},
+		},
+		started: make(chan struct{}),
+	}
+}
+
+func (f *fakeBackend) Home(ctx context.Context) (HomeData, error) {
+	if err := ctx.Err(); err != nil {
+		return HomeData{}, err
+	}
+	return f.home, nil
+}
+
+func (f *fakeBackend) Plan(ctx context.Context, rootIndex int) ([]EntryDTO, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	f.planCalls++
+	call := f.planCalls
+	fn := f.planFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(call, rootIndex)
+	}
+	return nil, nil
+}
+
+func (f *fakeBackend) planCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.planCalls
+}
+
+func (f *fakeBackend) Push(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error) {
+	f.mu.Lock()
+	f.pushPaths = append([]string(nil), paths...)
+	f.mu.Unlock()
+	if f.block {
+		f.startOnce.Do(func() { close(f.started) })
+		<-ctx.Done()
+		return OpResult{}, ctx.Err()
+	}
+	for i, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return OpResult{}, err
+		}
+		if onProgress != nil {
+			onProgress(ProgressDTO{RelPath: p, Done: i + 1, Total: len(paths)})
+		}
+	}
+	return OpResult{Uploaded: len(paths)}, nil
+}
+
+func (f *fakeBackend) Pull(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error) {
+	f.mu.Lock()
+	f.pullPaths = append([]string(nil), paths...)
+	f.mu.Unlock()
+	for i, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return OpResult{}, err
+		}
+		if onProgress != nil {
+			onProgress(ProgressDTO{RelPath: p, Done: i + 1, Total: len(paths)})
+		}
+	}
+	return OpResult{Downloaded: len(paths)}, nil
+}
+
+func newFakeHomeModel(t *testing.T, f *fakeBackend) Model {
+	t.Helper()
+	m := New(f)
+	return runCmds(t, m, m.Init())
+}
+
+func enterFakeRoot(t *testing.T, m Model) Model {
+	t.Helper()
+	updated, c := press(t, m, "enter")
+	return runCmds(t, updated, c)
+}
+
+func TestFakeBackendEnterRootShowsFilesAndStatus(t *testing.T) {
+	f := newFakeBackend()
+	f.planFn = func(call, rootIndex int) ([]EntryDTO, error) {
+		return []EntryDTO{
+			{RelPath: "a.txt", Status: statusLocalOnly, LocalSize: 100},
+			{RelPath: "sub/b.txt", Status: statusDiffers, LocalSize: 200, RemoteSize: 150},
+			{RelPath: "c.txt", Status: statusSynced, LocalSize: 50, RemoteSize: 50},
+		}, nil
+	}
+	m := newFakeHomeModel(t, f)
+	m = enterFakeRoot(t, m)
+	if m.mode != modeList {
+		t.Fatalf("mode = %v, want list", m.mode)
+	}
+	view := viewOf(m)
+	for _, want := range []string{"a.txt", "b.txt", "+ local 1", "~ differs 1", "- remote 0", "= synced 1"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("list view missing %q:\n%s", want, view)
+		}
+	}
+	found := false
+	for _, file := range allFilesOf(m.root().tops) {
+		if file.path == "sub/b.txt" {
+			found = true
+			if file.status != statusDiffers {
+				t.Fatalf("sub/b.txt status = %s, want differs", file.status.label())
+			}
+		}
+	}
+	if !found {
+		t.Fatal("sub/b.txt missing from tree built from fake plan")
+	}
+}
+
+func TestFakeBackendPushSelectedFileOnlyWithProgress(t *testing.T) {
+	f := newFakeBackend()
+	f.planFn = func(call, rootIndex int) ([]EntryDTO, error) {
+		return []EntryDTO{
+			{RelPath: "a.txt", Status: statusLocalOnly, LocalSize: 100},
+			{RelPath: "b.txt", Status: statusLocalOnly, LocalSize: 100},
+		}, nil
+	}
+	m := newFakeHomeModel(t, f)
+	m = enterFakeRoot(t, m)
+	m, _ = press(t, m, "space") // select a.txt (cursor row)
+	m, _ = press(t, m, "p")
+	if m.mode != modeModal {
+		t.Fatalf("mode after p = %v, want modal", m.mode)
+	}
+	m, _ = press(t, m, "enter")
+	if m.mode != modeProgress {
+		t.Fatalf("mode after modal enter = %v, want progress", m.mode)
+	}
+	f.mu.Lock()
+	gotPaths := len(f.pushPaths)
+	f.mu.Unlock()
+	if gotPaths != 0 {
+		t.Fatal("backend Push should not run before the op Cmd executes")
+	}
+	if m.opCmd == nil {
+		t.Fatal("op Cmd not stored on model")
+	}
+	doneMsg := m.opCmd()
+	progMsg := m.readerCmd()
+	if progMsg == nil {
+		t.Fatal("reader Cmd produced no progress message")
+	}
+	updated, _ := m.Update(progMsg)
+	m = updated.(Model)
+	view := viewOf(m)
+	for _, want := range []string{"Pushing", "a.txt", "1/1"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("progress view missing %q:\n%s", want, view)
+		}
+	}
+	f.mu.Lock()
+	paths := append([]string(nil), f.pushPaths...)
+	f.mu.Unlock()
+	if len(paths) != 1 || paths[0] != "a.txt" {
+		t.Fatalf("backend received paths %v, want [a.txt]", paths)
+	}
+	updated, _ = m.Update(doneMsg)
+	m = updated.(Model)
+	if m.mode != modeList {
+		t.Fatalf("mode after opDone = %v, want list", m.mode)
+	}
+}
+
+func TestFakeBackendEscCancelsAndRefreshesPlan(t *testing.T) {
+	f := newFakeBackend()
+	f.block = true
+	f.planFn = func(call, rootIndex int) ([]EntryDTO, error) {
+		return []EntryDTO{{RelPath: "a.txt", Status: statusLocalOnly, LocalSize: 100}}, nil
+	}
+	m := newFakeHomeModel(t, f)
+	m = enterFakeRoot(t, m)
+	m, _ = press(t, m, "space")
+	m, _ = press(t, m, "p")
+	m, _ = press(t, m, "enter")
+	if m.mode != modeProgress {
+		t.Fatalf("mode = %v, want progress", m.mode)
+	}
+	doneCh := make(chan interface{}, 1)
+	go func() { doneCh <- m.opCmd() }()
+	select {
+	case <-f.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("backend Push did not start")
+	}
+	m, _ = press(t, m, "esc")
+	if m.mode != modeProgress {
+		t.Fatalf("mode after esc = %v, want still progress until opDone", m.mode)
+	}
+	var raw interface{}
+	select {
+	case raw = <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("op Cmd did not return after cancel")
+	}
+	done, ok := raw.(opDoneMsg)
+	if !ok {
+		t.Fatalf("op Cmd returned %T, want opDoneMsg", raw)
+	}
+	if !done.cancelled {
+		t.Fatalf("opDone cancelled = false, want true (err=%v)", done.err)
+	}
+	callsBefore := f.planCount()
+	updated, cmd := m.Update(done)
+	m = updated.(Model)
+	if m.mode != modeList {
+		t.Fatalf("mode after cancelled opDone = %v, want list", m.mode)
+	}
+	if !strings.Contains(m.statusMsg, "cancelled") {
+		t.Fatalf("statusMsg = %q, want cancelled summary", m.statusMsg)
+	}
+	m = runCmds(t, m, cmd)
+	if got := f.planCount(); got != callsBefore+1 {
+		t.Fatalf("Plan calls after opDone refresh = %d, want %d", got, callsBefore+1)
+	}
+}
+
+func TestFakeBackendOpDoneSummaryAndSelectionPrune(t *testing.T) {
+	f := newFakeBackend()
+	f.planFn = func(call, rootIndex int) ([]EntryDTO, error) {
+		if call == 1 {
+			return []EntryDTO{
+				{RelPath: "a.txt", Status: statusLocalOnly, LocalSize: 100},
+				{RelPath: "b.txt", Status: statusLocalOnly, LocalSize: 100},
+			}, nil
+		}
+		return []EntryDTO{{RelPath: "a.txt", Status: statusSynced, LocalSize: 100, RemoteSize: 100}}, nil
+	}
+	m := newFakeHomeModel(t, f)
+	m = enterFakeRoot(t, m)
+	m, _ = press(t, m, "space") // a.txt
+	m, _ = press(t, m, "j")
+	m, _ = press(t, m, "space") // b.txt
+	if got := len(m.selectedFiles()); got != 2 {
+		t.Fatalf("selected = %d, want 2", got)
+	}
+	m, _ = press(t, m, "p")
+	m, _ = press(t, m, "enter")
+	doneMsg := m.opCmd()
+	for {
+		if m.readerCmd == nil {
+			break
+		}
+		pm := m.readerCmd()
+		if pm == nil {
+			break
+		}
+		updated, _ := m.Update(pm)
+		m = updated.(Model)
+	}
+	updated, cmd := m.Update(doneMsg)
+	m = updated.(Model)
+	if !strings.Contains(m.statusMsg, "uploaded 2") {
+		t.Fatalf("statusMsg = %q, want uploaded count", m.statusMsg)
+	}
+	m = runCmds(t, m, cmd)
+	if view := viewOf(m); !strings.Contains(view, "uploaded 2") {
+		t.Fatalf("status line should show uploaded count:\n%s", view)
+	}
+	sel := m.selectedFiles()
+	if len(sel) != 1 || sel[0].path != "a.txt" {
+		t.Fatalf("selection after refresh = %v, want only a.txt (b.txt pruned)", sel)
+	}
+}
+
+func TestFakeBackendHomeDisabledAndUnknownLastSync(t *testing.T) {
+	f := newFakeBackend()
+	f.home.Entries = []HomeEntry{
+		{Title: "Skills", DisplayPath: "~/.agents/skills", RootIndex: 0},
+		{Title: "SecretBox", DisplayPath: "(no path set)", RootIndex: -1, DisabledReason: "PathTarget not set — cannot open"},
+	}
+	m := newFakeHomeModel(t, f)
+	view := viewOf(m)
+	if !strings.Contains(view, "Welcome back, Tester. Last sync unknown") {
+		t.Fatalf("home view should show unknown last sync:\n%s", view)
+	}
+	m, _ = press(t, m, "j")
+	m, _ = press(t, m, "enter")
+	if m.mode != modeHome {
+		t.Fatalf("enter disabled mode = %v, want home", m.mode)
+	}
+	if !strings.Contains(m.statusMsg, "Cannot open: PathTarget not set") {
+		t.Fatalf("statusMsg = %q, want Cannot open reason", m.statusMsg)
+	}
+}
+
+func TestFakeBackendHomeRelativeLastSync(t *testing.T) {
+	f := newFakeBackend()
+	f.home.LastSync = time.Now().Add(-3 * time.Hour)
+	m := newFakeHomeModel(t, f)
+	if view := viewOf(m); !strings.Contains(view, "Last sync 3 hours ago") {
+		t.Fatalf("home view should show relative last sync:\n%s", view)
+	}
+}
+
+// Real (non-mock) branch: Connected=false shows the red disconnected
+// status with no "(mock)" suffix anywhere on the status line.
+func TestFakeBackendHomeDisconnectedRealStatus(t *testing.T) {
+	f := newFakeBackend()
+	f.home.Connected = false
+	f.home.LastSync = time.Time{}
+	m := newFakeHomeModel(t, f)
+	view := viewOf(m)
+	plain := stripANSIForTest(view)
+	if !strings.Contains(plain, "* R2 disconnected") {
+		t.Fatalf("home view missing disconnected status: %s", view)
+	}
+	if strings.Contains(plain, "R2 connected") {
+		t.Fatalf("disconnected home must not claim connected: %s", view)
+	}
+	first := stripANSIForTest(strings.Split(view, "\n")[0])
+	if strings.Contains(first, "(mock)") {
+		t.Fatalf("real-branch status line must not carry (mock): %q", first)
+	}
+	if !strings.Contains(plain, "Last sync unknown") {
+		t.Fatalf("zero LastSync should show unknown: %s", view)
+	}
+}
+
+// Real (non-mock) branch: Connected=true shows the green connected status
+// without the "(mock)" suffix the preview adds.
+func TestFakeBackendHomeConnectedRealStatusNoMockSuffix(t *testing.T) {
+	f := newFakeBackend()
+	f.home.LastSync = time.Now().Add(-2 * time.Hour)
+	m := newFakeHomeModel(t, f)
+	view := viewOf(m)
+	plain := stripANSIForTest(view)
+	first := stripANSIForTest(strings.Split(view, "\n")[0])
+	if !strings.HasSuffix(first, "* R2 connected") {
+		t.Fatalf("real connected status line = %q, want suffix %q", first, "* R2 connected")
+	}
+	if strings.Contains(first, "(mock)") {
+		t.Fatalf("real-branch status line must not carry (mock): %q", first)
+	}
+	if !strings.Contains(plain, "Last sync 2 hours ago") {
+		t.Fatalf("home view should show relative last sync: %s", view)
+	}
+}
+
+func TestFakeBackendNothingToPush(t *testing.T) {
+	f := newFakeBackend()
+	f.planFn = func(call, rootIndex int) ([]EntryDTO, error) {
+		return []EntryDTO{{RelPath: "a.txt", Status: statusSynced, LocalSize: 100, RemoteSize: 100}}, nil
+	}
+	m := newFakeHomeModel(t, f)
+	m = enterFakeRoot(t, m)
+	m, _ = press(t, m, "f") // hide-synced -> all
+	m, _ = press(t, m, "space")
+	m, _ = press(t, m, "p")
+	if m.mode != modeList {
+		t.Fatalf("mode after p on synced-only = %v, want list (no modal)", m.mode)
+	}
+	if !strings.Contains(m.statusMsg, "nothing to push") {
+		t.Fatalf("statusMsg = %q, want nothing to push", m.statusMsg)
+	}
+}
