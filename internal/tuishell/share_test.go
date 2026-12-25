@@ -8,6 +8,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 )
 
 func dropForTest(t *testing.T, m Model, content string) Model {
@@ -289,7 +292,8 @@ func TestShareEnterProgressThenResult(t *testing.T) {
 	plain = stripANSIForTest(viewOf(m))
 	for _, want := range []string{
 		"Link ready",
-		"https://example.invalid/share/abc",
+		"Link: hello.txt",
+		"(Ctrl+Click to open)",
 		"Expires: " + expires.Format(time.RFC3339) + " (5h)",
 		"Share/abc/hello.txt",
 		"Files: 3",
@@ -299,7 +303,7 @@ func TestShareEnterProgressThenResult(t *testing.T) {
 		"skip-7/.env",
 		"… and 2 more",
 		"Anyone with this link can download this file until it expires.",
-		"d revoke link  esc back",
+		"c copy link  d revoke link  esc back",
 	} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("result view missing %q:\n%s", want, plain)
@@ -307,6 +311,13 @@ func TestShareEnterProgressThenResult(t *testing.T) {
 	}
 	if strings.Contains(plain, "skip-8/.env") || strings.Contains(plain, "skip-9/.env") {
 		t.Errorf("result view lists beyond the first 8 skipped:\n%s", plain)
+	}
+	rawView := viewOf(m)
+	if !strings.Contains(rawView, "\x1b]8;;https://example.invalid/share/abc") {
+		t.Errorf("result view missing OSC8 hyperlink opener with full URL:\n%q", rawView)
+	}
+	if strings.Contains(plain, "https://example.invalid/share/abc") {
+		t.Errorf("result view prints full URL as visible text:\n%s", plain)
 	}
 }
 
@@ -378,8 +389,11 @@ func TestShareResultRevokeFlow(t *testing.T) {
 			t.Errorf("revoked view missing %q:\n%s", want, plain)
 		}
 	}
-	if !strings.Contains(plain, m.shareResult.URL) {
-		t.Errorf("revoked view should still show URL:\n%s", plain)
+	if strings.Contains(plain, m.shareResult.URL) {
+		t.Errorf("revoked view must not print the full URL as visible text:\n%s", plain)
+	}
+	if !strings.Contains(plain, "Link: hello.txt (revoked)") {
+		t.Errorf("revoked view missing basename link line:\n%s", plain)
 	}
 	// Second d must not call again.
 	m, cmd = press(t, m, "d")
@@ -388,6 +402,14 @@ func TestShareResultRevokeFlow(t *testing.T) {
 	}
 	if got := f.deleteCount(); got != 1 {
 		t.Fatalf("DeleteShare calls after second d = %d, want 1", got)
+	}
+	// c must not copy once revoked.
+	m, cmd = press(t, m, "c")
+	if cmd != nil {
+		t.Fatal("c after revoke returned a Cmd, want nil")
+	}
+	if strings.Contains(stripANSIForTest(viewOf(m)), "Link copied") {
+		t.Fatal("revoked result shows Link copied after c")
 	}
 	m, _ = press(t, m, "esc")
 	if m.mode != modeHome {
@@ -517,5 +539,110 @@ func TestMockBackendShareDTO(t *testing.T) {
 	}
 	if err := (MockBackend{}).DeleteShare(context.Background(), res.Key); err != nil {
 		t.Errorf("MockBackend.DeleteShare: %v", err)
+	}
+}
+
+func driveToShareResultForTest(t *testing.T, f *fakeBackend) Model {
+	t.Helper()
+	m := dropForTest(t, newFakeHomeModel(t, f), "/tmp/hello.txt")
+	m, _ = press(t, m, "enter")
+	m = runShareOp(t, m)
+	if m.mode != modeShareResult {
+		t.Fatalf("mode = %v, want shareResult", m.mode)
+	}
+	return m
+}
+
+func TestShareResultLinkHyperlinkAndCopyKey(t *testing.T) {
+	f := newFakeBackend()
+	m := driveToShareResultForTest(t, f)
+	url := m.shareResult.URL
+	if url == "" {
+		t.Fatal("result URL empty, want fake share URL")
+	}
+	raw := viewOf(m)
+	if !strings.Contains(raw, "\x1b]8;;"+url+"\x07") {
+		t.Fatalf("result view missing OSC8 hyperlink opener for full URL:\n%q", raw)
+	}
+	if !strings.Contains(raw, "\x1b]8;;\x07") {
+		t.Fatalf("result view missing OSC8 hyperlink reset:\n%q", raw)
+	}
+	plain := stripANSIForTest(raw)
+	for _, want := range []string{"Link: hello.txt", "(Ctrl+Click to open)", "c copy link  d revoke link  esc back"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("result view missing %q:\n%s", want, plain)
+		}
+	}
+	if strings.Contains(plain, url) {
+		t.Errorf("result view prints full URL as visible text:\n%s", plain)
+	}
+	if strings.Contains(plain, "Link copied") {
+		t.Errorf("result view shows Link copied before c:\n%s", plain)
+	}
+	// c copies the full URL through tea.SetClipboard (OSC52 via the program);
+	// executing the Cmd here only yields the internal clipboard message it
+	// carries, which must hold the full URL. No URL may leak into the View.
+	m, cmd := press(t, m, "c")
+	if cmd == nil {
+		t.Fatal("c on result returned nil Cmd, want clipboard Cmd")
+	}
+	msg := cmd()
+	if msg == nil {
+		t.Fatal("clipboard Cmd returned nil Msg")
+	}
+	if got := fmt.Sprint(msg); !strings.Contains(got, url) {
+		t.Fatalf("clipboard Cmd Msg = %q, want it to carry full URL %q", got, url)
+	}
+	plain = stripANSIForTest(viewOf(m))
+	if !strings.Contains(plain, "Link copied") {
+		t.Fatalf("result view missing Link copied after c:\n%s", plain)
+	}
+	if strings.Contains(plain, url) {
+		t.Fatalf("full URL leaked into visible view after c:\n%s", plain)
+	}
+	// c again works.
+	m, cmd = press(t, m, "c")
+	if cmd == nil {
+		t.Fatal("second c returned nil Cmd, want clipboard Cmd")
+	}
+	_ = cmd
+}
+
+func TestShareCopyKeyInOtherModesDoesNothing(t *testing.T) {
+	f := newFakeBackend()
+	home := newFakeHomeModel(t, f)
+	if _, cmd := press(t, home, "c"); cmd != nil {
+		t.Fatal("c in home returned a Cmd, want nil")
+	}
+	m := dropForTest(t, newFakeHomeModel(t, f), "/tmp/hello.txt")
+	if m.mode != modeShareConfirm {
+		t.Fatalf("mode after drop = %v, want shareConfirm", m.mode)
+	}
+	m2, cmd := press(t, m, "c")
+	if cmd != nil {
+		t.Fatal("c in shareConfirm returned a Cmd, want nil")
+	}
+	if m2.mode != modeShareConfirm || m2.shareCopied {
+		t.Fatalf("c in shareConfirm changed model: mode=%v copied=%v", m2.mode, m2.shareCopied)
+	}
+}
+
+func TestShareResultNarrowWidthNoOverflow(t *testing.T) {
+	for _, width := range []int{24, 10} {
+		f := newFakeBackend()
+		m := driveToShareResultForTest(t, f)
+		updated, _ := m.Update(tea.WindowSizeMsg{Width: width, Height: 40})
+		m = updated.(Model)
+		limit := m.effectiveWidth()
+		view := viewOf(m)
+		for _, line := range strings.Split(view, "\n") {
+			if got := lipgloss.Width(stripANSIForTest(line)); got > limit {
+				t.Fatalf("width %d: line visible width %d > %d: %q\nfull view:\n%s", width, got, limit, stripANSIForTest(line), view)
+			}
+		}
+		plain := stripANSIForTest(view)
+		if !strings.Contains(plain, "Link:") || !strings.Contains(plain, "hello") {
+			t.Fatalf("width %d: narrow result missing truncated link line:\n%s", width, plain)
+		}
 	}
 }

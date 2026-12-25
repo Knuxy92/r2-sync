@@ -598,11 +598,30 @@ func TestMockRootsShape(t *testing.T) {
 }
 func stripANSIForTest(s string) string {
 	var b strings.Builder
-	inEsc := false
+	inEsc, inCSI, inOSC := false, false, false
 	for _, r := range s {
+		if inOSC {
+			if r == '\a' {
+				inOSC = false
+			} else if r == '\x1b' {
+				inOSC = false
+				inEsc = true
+			}
+			continue
+		}
+		if inCSI {
+			if r >= '@' && r <= '~' {
+				inCSI = false
+			}
+			continue
+		}
 		if inEsc {
-			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
-				inEsc = false
+			inEsc = false
+			switch r {
+			case ']':
+				inOSC = true
+			case '[':
+				inCSI = true
 			}
 			continue
 		}
@@ -791,10 +810,10 @@ func TestHomeShowsDragDropHint(t *testing.T) {
 		t.Fatalf("mode=%v, want home", m.mode)
 	}
 	plain := stripANSIForTest(viewOf(m))
-	if !strings.Contains(plain, "Drag Drop Here To Share File") {
+	if !strings.Contains(plain, "Drag Drop Here To Share File / Folder") {
 		t.Fatalf("home view missing drag-drop hint:\n%s", plain)
 	}
-	hintIdx := strings.Index(plain, "Drag Drop Here To Share File")
+	hintIdx := strings.Index(plain, "Drag Drop Here To Share File / Folder")
 	footerIdx := strings.Index(plain, "j/k move")
 	if footerIdx < 0 || hintIdx > footerIdx {
 		t.Fatalf("drag-drop hint should appear before the footer:\n%s", plain)
@@ -812,7 +831,7 @@ func TestHomeSetupNeededShowsDragDropHint(t *testing.T) {
 	if !strings.Contains(plain, "R2 not configured") {
 		t.Fatalf("setup-needed home missing banner:\n%s", plain)
 	}
-	if !strings.Contains(plain, "Drag Drop Here To Share File") {
+	if !strings.Contains(plain, "Drag Drop Here To Share File / Folder") {
 		t.Fatalf("setup-needed home missing drag-drop hint:\n%s", plain)
 	}
 }
@@ -827,7 +846,7 @@ func TestHomeDisconnectedShowsDragDropHint(t *testing.T) {
 	if !strings.Contains(plain, "* R2 disconnected") {
 		t.Fatalf("disconnected home missing status:\n%s", plain)
 	}
-	if !strings.Contains(plain, "Drag Drop Here To Share File") {
+	if !strings.Contains(plain, "Drag Drop Here To Share File / Folder") {
 		t.Fatalf("disconnected home missing drag-drop hint:\n%s", plain)
 	}
 }

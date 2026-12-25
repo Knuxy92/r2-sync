@@ -17,6 +17,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 var (
@@ -324,6 +325,7 @@ type Model struct {
 	shareResult     ShareResultDTO
 	shareErr        string
 	shareRevoked    bool
+	shareCopied     bool
 	shareCancel     context.CancelFunc
 	shareSeq        int
 	shareCh         chan ShareProgressDTO
@@ -1105,6 +1107,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.shareResult = msg.result
 		m.shareErr = ""
 		m.shareRevoked = false
+		m.shareCopied = false
 		return m, nil
 	case shareDeleteDoneMsg:
 		if msg.seq != m.shareSeq {
@@ -1123,6 +1126,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.shareRevoked = true
 		m.shareErr = ""
+		m.shareCopied = false
 		return m, nil
 	case tickMsg:
 		if m.mode != modeProgress {
@@ -1565,6 +1569,7 @@ func (m Model) updateShareKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.shareRelPath = ""
 			m.shareResult = ShareResultDTO{}
 			m.shareRevoked = false
+			m.shareCopied = false
 			m.mode = modeShareProgress
 			return m, m.startShareCmd()
 		case "esc":
@@ -1604,6 +1609,12 @@ func (m Model) updateShareKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.mode = modeHome
 			}
 			return m, nil
+		case "c":
+			if m.shareBusy || m.shareRevoked || m.shareResult.URL == "" {
+				return m, nil
+			}
+			m.shareCopied = true
+			return m, tea.SetClipboard(m.shareResult.URL)
 		case "d":
 			if m.shareBusy || m.shareRevoked || m.shareResult.URL == "" || m.shareResult.Key == "" || m.backend == nil {
 				return m, nil
@@ -1614,6 +1625,7 @@ func (m Model) updateShareKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.shareCancel = cancel
 			m.shareBusy = true
 			m.shareErr = ""
+			m.shareCopied = false
 			sharedKey := m.shareResult.Key
 			b := m.backend
 			cmd := func() tea.Msg {
@@ -2454,7 +2466,7 @@ func (m Model) homeRender() string {
 		lines = append(lines, truncateRunes(m.statusMsg, w))
 	}
 	lines = append(lines, "")
-	lines = append(lines, styleDropHint.Render(truncateRunes("  Drag Drop Here To Share File", w)))
+	lines = append(lines, styleDropHint.Render(truncateRunes("  Drag Drop Here To Share File / Folder", w)))
 	lines = append(lines, m.separatorLine())
 	footer := "j/k move  enter open  q quit"
 	if m.homeSetupNeeded {
@@ -2588,6 +2600,54 @@ func (m Model) shareProgressRender() string {
 	return strings.Join(lines, "\n")
 }
 
+// shareLinkBase returns the visible file name for a share result: the last
+// path segment of the object Key (keys always use forward slashes), falling
+// back to the dropped local path, then a generic label.
+func (m Model) shareLinkBase() string {
+	base := m.shareResult.Key
+	if i := strings.LastIndex(base, "/"); i >= 0 {
+		base = base[i+1:]
+	}
+	if base == "" {
+		base = filepath.Base(m.sharePath)
+	}
+	if base == "" || base == "." || base == "/" {
+		base = "link"
+	}
+	return base
+}
+
+// shareLinkLine renders the result link without printing the full URL: the
+// visible text is "Link: <basename>" plus a short hint, and (while the link
+// is live) the basename carries an OSC 8 hyperlink to the full URL so
+// Ctrl+Click opens it. The visible text is truncated to the terminal width
+// with the ANSI-aware ansi.Truncate before any escape sequences are added,
+// so a narrow terminal can never cut an escape sequence in half.
+func (m Model) shareLinkLine(w int) string {
+	prefix := "Link: "
+	suffix := " (Ctrl+Click to open)"
+	if m.shareRevoked {
+		suffix = " (revoked)"
+	}
+	avail := w - ansi.StringWidth(prefix) - ansi.StringWidth(suffix)
+	if avail < 8 {
+		suffix = ""
+		avail = w - ansi.StringWidth(prefix)
+	}
+	if avail < 1 {
+		avail = 1
+	}
+	disp := ansi.Truncate(m.shareLinkBase(), avail, "…")
+	if m.shareRevoked {
+		return styleGray.Render(ansi.Truncate(prefix+disp+suffix, w, "…"))
+	}
+	if m.shareResult.URL == "" {
+		return ansi.Truncate(prefix+disp+suffix, w, "…")
+	}
+	linkStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6")).Hyperlink(m.shareResult.URL)
+	return prefix + linkStyle.Render(disp) + suffix
+}
+
 func (m Model) shareResultRender() string {
 	w := m.effectiveWidth()
 	lines := []string{
@@ -2602,14 +2662,7 @@ func (m Model) shareResultRender() string {
 		return strings.Join(lines, "\n")
 	}
 	lines = append(lines, styleBold.Render("Link ready"))
-	urlText := m.shareResult.URL
-	if m.shareRevoked {
-		urlText += " (revoked)"
-		urlText = truncateRunes(urlText, w)
-		lines = append(lines, styleGray.Render(urlText))
-	} else {
-		lines = append(lines, truncateRunes(urlText, w))
-	}
+	lines = append(lines, m.shareLinkLine(w))
 	lines = append(lines, truncateRunes(fmt.Sprintf("Expires: %s (%s)", m.shareResult.ExpiresAt.Format(time.RFC3339), m.shareExpiryLabel()), w))
 	if m.shareResult.Key != "" {
 		lines = append(lines, styleGray.Render(truncateRunes("Key: "+m.shareResult.Key, w)))
@@ -2647,8 +2700,11 @@ func (m Model) shareResultRender() string {
 	if m.shareErr != "" {
 		lines = append(lines, styleRed.Render(truncateRunes(m.shareErr, w)))
 	}
+	if m.shareCopied {
+		lines = append(lines, styleGreen.Render(truncateRunes("Link copied", w)))
+	}
 	lines = append(lines, m.separatorLine())
-	lines = append(lines, truncateRunes("d revoke link  esc back", w))
+	lines = append(lines, truncateRunes("c copy link  d revoke link  esc back", w))
 	return strings.Join(lines, "\n")
 }
 
