@@ -7,6 +7,10 @@ TUI ซิงก์โฟลเดอร์ตั้งค่าขึ้น/ล
 - Linux: `GOOS=linux GOARCH=amd64 go build -o r2-sync ./cmd/r2-sync`
 - ระหว่างพัฒนา: `go run ./cmd/r2-sync` จากโฟลเดอร์ r2-sync (อ่าน .env ใน cwd, ถ้าไม่มีดูข้าง exe)
 - .env ต้องมี: R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUGET_NAME (หรือ R2_BUCKET_NAME), ACCOUNT_ID — ห้าม commit/push ไฟล์นี้ (อยู่ใน .gitignore แล้ว)
+- คำแนะนำ token: สร้าง R2 API token แบบจำกัดเฉพาะ bucket ที่ใช้ สิทธิ์ Object Read & Write แทน admin token ทั้งบัญชี (แอปใช้ List/Get/Put/Presign/Delete)
+- .env: inline comment หลังค่าต้องเว้นวรรคหน้า # เช่น `KEY=value # comment` ส่วน comment จะถูกตัดทิ้ง ส่วน # ที่อยู่ใน quotes ไม่ถูกตัด และค่าที่ครอบด้วย quotes ทั้งค่าเก็บเนื้อข้างในตามเดิม (ตัดเฉพาะเครื่องหมาย quotes ออก) env ที่ตั้งเป็นช่องว่างล้วนไม่ชนะค่าในไฟล์ ค่าใน .env ยังมีผล
+- `config.yaml` พัง: แอปเปิดต่อแบบ degraded ด้วย roots builtins และโชว์ warning บน Home ไม่ exit ส่วน custom roots/share policy จากไฟล์ที่พังจะไม่ถูกใช้
+- Audit log: ไฟล์ `r2-sync-audit.log` อยู่ข้างไฟล์ `.env` หนึ่งบรรทัดต่อ Push/Pull/Share/Revoke/Save เก็บเวลา op target/key และผลเท่านั้น ไม่มี URL เต็มหรือ secret เขียน log ไม่ได้จะไม่ทำให้งานหลักพัง
 - เปิดครั้งแรกโดยไม่มี .env และไม่มีค่าใน env (ต้องรันในเทอร์มินัล): โปรแกรมเข้า TUI หน้า Home พร้อมแบนเนอร์อังกฤษ `▲ R2 not configured — missing: ... — press s to set up` แถว root ทั้งหมดกดเข้าไม่ได้ กด `s` หรือ `Enter` เปิดฟอร์ม `R2 Setup`: `tab`/`↑`/`↓` เลือกช่อง, `Enter` บันทึก, `Esc` ยกเลิกกลับ Home ไม่เขียนไฟล์, `Ctrl+C` ออก — ค่าที่มีอยู่แล้วถูกเติมไว้ให้ยกเว้น secret (ว่างเสมอ แสดงเป็น • ขณะพิมพ์) วางค่าด้วย Ctrl+V ได้บนเทอร์มินัลที่รองรับ bracketed paste (Windows Terminal ให้ Ctrl+V, iTerm2 ให้ Cmd+V) — ข้อความที่วางถูกตัด CR/LF และตัวอักษรควบคุมออกเป็นบรรทัดเดียวและไม่กดบันทึกเอง; บนเทอร์มินัลที่ไม่รองรับข้อความจะมาทีละตัวอักษรเหมือนพิมพ์เอง
 - โยนไฟล์/โฟลเดอร์เข้า terminal (drag-drop หรือวาง path ด้วย Ctrl+V) ขณะอยู่หน้า Home หรือหน้า List (ไม่ใช่ตอนพิมพ์ค้นหา และไม่ใช่ในช่อง setup): เปิดหน้ายืนยัน Share ทันที path แรกคือไฟล์ที่จะแชร์ ถ้าวางมาหลาย path ใช้เฉพาะ path แรก เลือกอายุได้ `1h 3h 5h 1d 3d 7d` (default `1d`) ด้วย `tab`/`↑`/`↓` หรือเลข `1`-`6` กด `Enter` เริ่มแชร์ ไฟล์ที่ถูกตัดตาม share policy จะแสดงในรายการ Skipped หลังเสร็จ ได้ลิงก์พร้อมวันหมดอายุในหน้า result (ชื่อไฟล์เป็นลิงก์ กด Ctrl+Click เปิดในเบราว์เซอร์บนเทอร์มินัลที่รองรับ hyperlink กด `c` หรือคลิกปุ่มซ้ายที่บรรทัด Link (เฉพาะหน้า result) เพื่อ copy ลิงก์เต็มลง clipboard — หลัง copy ข้อความจะเปลี่ยนเป็น “✓ Copied — paste it anywhere”) กด `d` เพิกถอนลิงก์ (ลบ object ทิ้ง) `esc` กลับหน้าก่อน ระหว่างแชร์ `esc` ยกเลิกกลับหน้ายืนยัน
 - ถ้า config ขาดแต่ stdin ไม่ใช่เทอร์มินัล: โปรแกรมพิมพ์คำแนะนำภาษาอังกฤษลง stderr (ชื่อ key ที่ขาด + ตัวอย่าง 4 บรรทัด `KEY=` + บอกให้รันในเทอร์มินัลหรือตั้ง env) แล้ว exit 1 โดยไม่เขียนไฟล์และไม่พิมพ์ค่าที่ตั้งไว้กลับออกไป
@@ -40,6 +44,8 @@ TUI ซิงก์โฟลเดอร์ตั้งค่าขึ้น/ล
 ## ข้อจำกัด MVP (รู้ก่อนใช้)
 - ไม่ลบไฟล์ฝั่งไหนเลย: Push/Pull เขียนทับเฉพาะไฟล์ที่ differs และไฟล์ใหม่เท่านั้น (last-push-wins เมื่อกดยืนยัน)
 - ไม่มีเข้ารหัส, ไม่มี auto-sync/watch, สร้าง bucket ให้ไม่ได้, ไม่รวม git
+- ไฟล์บน R2 เป็น plaintext: ใครเข้าถึง bucket/token ได้อ่านไฟล์ได้โดยตรง
+- ลิงก์แชร์เป็นแบบ anyone-with-link: ใครมีลิงก์ก็โหลดไฟล์ได้จนหมดอายุ ไม่ต้องมีบัญชี
 - ไฟล์ synced ที่ object หายใน remote จะไม่ถูกซ่อมอัตโนมัติ (ดู marker MISSING-OBJ ใน TUI)
 
 ## รัน smoke กับ R2 จริงซ้ำ (TEST prefix)

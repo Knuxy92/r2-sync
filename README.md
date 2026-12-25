@@ -91,6 +91,7 @@ Details (Thai): [plan/usage.md](./plan/usage.md).
 
 ## Troubleshooting
 
+- **`config.yaml` is broken** — the app still opens in degraded mode using the built-in roots, with a warning shown on the Welcome screen. Fix the file (or remove it) and restart.
 - **`* R2 disconnected`** — settings are present but the probe failed. Press `s` on the Welcome screen and check the keys.
 - **Program exits with a missing-keys hint** — you ran it without a terminal. Run it in a terminal, or create `.env` / set the environment variables first.
 - **Drag & drop does nothing** — your terminal must support bracketed paste (Windows Terminal, VS Code terminal, iTerm2, …). Otherwise copy the path (`Copy as path` in Explorer) and press `Ctrl+V` in the window.
