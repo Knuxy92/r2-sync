@@ -1005,6 +1005,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.prog.current = ""
 		m.resultText = fmt.Sprintf("%s done: done %d, failed %d (mock)", m.prog.action.verbLower(), m.prog.done, m.prog.failed)
 		return m, nil
+	case tea.PasteMsg:
+		return m.updatePaste(msg.Content)
+	case tea.PasteStartMsg, tea.PasteEndMsg:
+		return m, nil
 	case tea.KeyPressMsg:
 		return m.updateKey(msg)
 	}
@@ -1088,6 +1092,92 @@ func setupFieldError(f setupFieldState) string {
 		}
 	}
 	return ""
+}
+
+// sanitizePaste strips everything that must not enter a single-line
+// field from pasted text: CR/LF (paste must never submit), other control
+// runes, and escape sequences. Ordinary spaces are kept; validation
+// rejects them where they are not allowed.
+func sanitizePaste(s string) string {
+	r := []rune(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	i := 0
+	for i < len(r) {
+		c := r[i]
+		if c == 0x1b {
+			if i+1 >= len(r) {
+				break
+			}
+			switch r[i+1] {
+			case '[': // CSI: ESC [ parameter/intermediate bytes, one final byte
+				i += 2
+				for i < len(r) && !(r[i] >= 0x40 && r[i] <= 0x7e) {
+					i++
+				}
+				if i < len(r) {
+					i++
+				}
+			case ']': // OSC: ESC ] ... terminated by BEL or ESC \
+				i += 2
+				for i < len(r) && r[i] != 0x07 && !(r[i] == 0x1b && i+1 < len(r) && r[i+1] == '\\') {
+					i++
+				}
+				if i+1 < len(r) && r[i] == 0x1b {
+					i += 2
+				} else if i < len(r) {
+					i++
+				}
+			default: // ESC + intermediate bytes + one final byte
+				i++
+				for i < len(r) && r[i] >= 0x20 && r[i] <= 0x2f {
+					i++
+				}
+				if i < len(r) {
+					i++
+				}
+			}
+			continue
+		}
+		if c == '\r' || c == '\n' || c < 0x20 || c == 0x7f {
+			i++
+			continue
+		}
+		b.WriteRune(c)
+		i++
+	}
+	return b.String()
+}
+
+// updatePaste inserts bracketed-paste text into the focused setup field
+// or, while searching in the list, appends it to the search query. Every
+// other mode ignores the paste. Paste never moves focus or submits.
+func (m Model) updatePaste(content string) (tea.Model, tea.Cmd) {
+	text := sanitizePaste(content)
+	if text == "" {
+		return m, nil
+	}
+	if m.mode == modeSetup {
+		if m.setupBusy || len(m.setupFields) == 0 {
+			return m, nil
+		}
+		if m.setupFocus < 0 || m.setupFocus >= len(m.setupFields) {
+			m.setupFocus = 0
+		}
+		m.setupFields[m.setupFocus].value += text
+		m.setupErr = ""
+		return m, nil
+	}
+	if m.mode == modeList && m.searching {
+		root := m.root()
+		if root == nil {
+			return m, nil
+		}
+		root.state.search += text
+		m.adjustWindow()
+		return m, nil
+	}
+	return m, nil
 }
 
 func (m Model) updateSetupKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -1447,6 +1537,10 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 func (m Model) View() tea.View {
 	v := tea.NewView(m.render())
 	v.AltScreen = true
+	// Bracketed paste is on by default in Bubble Tea v2 (this flag
+	// only disables it); keep it explicit so terminals send Ctrl+V
+	// pastes as tea.PasteMsg instead of bare keystrokes.
+	v.DisableBracketedPasteMode = false
 	return v
 }
 
