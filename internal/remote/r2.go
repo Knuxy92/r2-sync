@@ -60,7 +60,7 @@ func (r *R2) List(ctx context.Context, prefix string) ([]Object, error) {
 			}
 			continue
 		}
-		objects = append(objects, Object{Key: info.Key, Size: info.Size})
+		objects = append(objects, Object{Key: info.Key, Size: info.Size, UpdatedAt: info.LastModified})
 	}
 	if firstErr != nil {
 		return nil, fmt.Errorf("remote: list %q: %w", prefix, firstErr)

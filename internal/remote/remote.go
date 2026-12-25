@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"time"
 )
 
 // ErrNotExist is returned (wrapped) when an object key does not exist.
@@ -17,6 +18,9 @@ var ErrNotExist = errors.New("remote: object does not exist")
 type Object struct {
 	Key  string
 	Size int64
+	// UpdatedAt is when the object was last modified remotely. It is the
+	// zero time when the adapter cannot supply a modification time.
+	UpdatedAt time.Time
 }
 
 // Remote is the storage interface the sync engine depends on.

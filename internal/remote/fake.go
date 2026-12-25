@@ -8,18 +8,24 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Fake is an in-memory Remote implementation safe for use in tests.
 // The zero value is not usable; construct it with NewFake.
+type storedObject struct {
+	data      []byte
+	updatedAt time.Time
+}
+
 type Fake struct {
 	mu      sync.Mutex
-	objects map[string][]byte
+	objects map[string]storedObject
 }
 
 // NewFake returns an empty in-memory Remote.
 func NewFake() *Fake {
-	return &Fake{objects: make(map[string][]byte)}
+	return &Fake{objects: make(map[string]storedObject)}
 }
 
 var _ Remote = (*Fake)(nil)
@@ -42,7 +48,8 @@ func (f *Fake) List(ctx context.Context, prefix string) ([]Object, error) {
 
 	objects := make([]Object, 0, len(keys))
 	for _, key := range keys {
-		objects = append(objects, Object{Key: key, Size: int64(len(f.objects[key]))})
+		stored := f.objects[key]
+		objects = append(objects, Object{Key: key, Size: int64(len(stored.data)), UpdatedAt: stored.updatedAt})
 	}
 	return objects, nil
 }
@@ -56,10 +63,11 @@ func (f *Fake) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	data, ok := f.objects[key]
+	stored, ok := f.objects[key]
 	if !ok {
 		return nil, fmt.Errorf("remote: get %q: %w", key, ErrNotExist)
 	}
+	data := stored.data
 	copied := make([]byte, len(data))
 	copy(copied, data)
 	return io.NopCloser(bytes.NewReader(copied)), nil
@@ -81,6 +89,6 @@ func (f *Fake) Put(ctx context.Context, key string, body io.Reader, size int64) 
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.objects[key] = data
+	f.objects[key] = storedObject{data: data, updatedAt: time.Now().UTC()}
 	return nil
 }

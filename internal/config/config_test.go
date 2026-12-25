@@ -256,3 +256,39 @@ func TestDefaultRootsData(t *testing.T) {
 		t.Errorf("DefaultRoots prefixes mismatch: %+v", roots)
 	}
 }
+
+func TestFindFileInWorkingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("custom: []\n"), 0600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	t.Chdir(dir)
+	if got := FindFile("config.yaml"); got != "config.yaml" {
+		t.Errorf("FindFile cwd hit = %q, want %q", got, "config.yaml")
+	}
+}
+
+func TestFindFileFallbackReturnsWorkingDirName(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	// The exe-directory hit case is not exercised here: the test binary
+	// location is not controllable from the test, so only the cwd-hit and
+	// fallback branches are verified.
+	got := FindFile("config.yaml")
+	if got != "config.yaml" {
+		t.Errorf("FindFile fallback = %q, want cwd name %q", got, "config.yaml")
+	}
+	if _, err := os.Stat(got); !os.IsNotExist(err) {
+		t.Errorf("fallback %q unexpectedly stat-able from empty cwd: %v", got, err)
+	}
+}
+
+func TestDefaultRootsPullLocalPathEmpty(t *testing.T) {
+	roots := RootsForHome(filepath.Join("home", "testuser"))
+	for _, r := range roots {
+		if r.PullLocalPath != "" {
+			t.Errorf("root %q PullLocalPath = %q, want empty (uses LocalPath)", r.Name, r.PullLocalPath)
+		}
+	}
+}

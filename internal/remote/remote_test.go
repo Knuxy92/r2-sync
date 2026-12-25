@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"io"
-	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"storage-cf/internal/config"
 )
@@ -69,8 +69,16 @@ func TestFakeListPrefixFilteringAndSorting(t *testing.T) {
 		{Key: "Skills/b.txt", Size: 2},
 		{Key: "Skills/sub/c.txt", Size: 3},
 	}
-	if !reflect.DeepEqual(got, want) {
+	if len(got) != len(want) {
 		t.Fatalf("List(Skills/) = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i].Key != want[i].Key || got[i].Size != want[i].Size {
+			t.Fatalf("List(Skills/)[%d] = %+v, want key=%q size=%d", i, got[i], want[i].Key, want[i].Size)
+		}
+		if got[i].UpdatedAt.IsZero() {
+			t.Errorf("List(Skills/)[%d] UpdatedAt is zero, want Put-stamped time", i)
+		}
 	}
 
 	all, err := fake.List(context.Background(), "")
@@ -79,6 +87,26 @@ func TestFakeListPrefixFilteringAndSorting(t *testing.T) {
 	}
 	if len(all) != 4 {
 		t.Fatalf("List(all) returned %d objects, want 4: %+v", len(all), all)
+	}
+}
+
+func TestFakeListUpdatedAtStampedOnPut(t *testing.T) {
+	fake := NewFake()
+	before := time.Now().UTC()
+	mustPut(t, fake, "Skills/hello.txt", "hello, r2")
+
+	objects, err := fake.List(context.Background(), "Skills/")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(objects) != 1 {
+		t.Fatalf("List returned %d objects, want 1: %+v", len(objects), objects)
+	}
+	if objects[0].UpdatedAt.IsZero() {
+		t.Fatal("UpdatedAt is zero after Put, want stamped time")
+	}
+	if objects[0].UpdatedAt.Before(before) {
+		t.Fatalf("UpdatedAt = %v, want not before Put time %v", objects[0].UpdatedAt, before)
 	}
 }
 
@@ -109,8 +137,14 @@ func TestFakePutOverwriteSameKey(t *testing.T) {
 		t.Fatalf("List: %v", err)
 	}
 	want := []Object{{Key: "k", Size: int64(len("second-value"))}}
-	if !reflect.DeepEqual(objects, want) {
+	if len(objects) != len(want) {
 		t.Fatalf("List after overwrite = %+v, want %+v", objects, want)
+	}
+	if objects[0].Key != want[0].Key || objects[0].Size != want[0].Size {
+		t.Fatalf("List after overwrite = %+v, want %+v", objects, want)
+	}
+	if objects[0].UpdatedAt.IsZero() {
+		t.Errorf("List after overwrite UpdatedAt is zero, want Put-stamped time")
 	}
 }
 

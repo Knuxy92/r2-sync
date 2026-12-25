@@ -52,6 +52,8 @@ type Root struct {
 	LocalPath    string
 	RemotePrefix string
 	Include      []string
+	// PullLocalPath is the local destination used by Pull when set; empty means LocalPath.
+	PullLocalPath string
 }
 
 // RootsForHome returns the default roots under the given home directory.
@@ -78,6 +80,25 @@ func DefaultRoots() ([]Root, error) {
 		return nil, fmt.Errorf("determine home directory: %w", err)
 	}
 	return RootsForHome(homeDir), nil
+}
+
+// FindFile returns name in the working directory when a file with that name
+// exists there, else the same name next to the executable when present
+// there, else name in the working directory (callers such as Load tolerate
+// a missing file).
+func FindFile(name string) string {
+	if _, err := os.Stat(name); err == nil {
+		return name
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return name
+	}
+	candidate := filepath.Join(filepath.Dir(exe), name)
+	if _, err := os.Stat(candidate); err == nil {
+		return candidate
+	}
+	return name
 }
 
 // Load reads settings from the .env file at path, with real environment
