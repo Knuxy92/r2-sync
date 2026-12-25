@@ -223,6 +223,59 @@ func TestSelectAllVisible(t *testing.T) {
 	}
 }
 
+func TestSelectAllFiles(t *testing.T) {
+	setup := func() Model {
+		t.Helper()
+		f := newFakeBackend()
+		f.planFn = func(call, rootIndex int) ([]EntryDTO, error) {
+			return []EntryDTO{
+				{RelPath: "visible.txt", Status: statusLocalOnly, LocalSize: 100},
+				{RelPath: "synced.txt", Status: statusSynced, LocalSize: 50, RemoteSize: 50},
+				{RelPath: "sub/folded.txt", Status: statusLocalOnly, LocalSize: 200},
+			}, nil
+		}
+		m := enterFakeRoot(t, newFakeHomeModel(t, f))
+		if m.root().state.filter != filterHideSynced {
+			t.Fatalf("filter = %s, want hide-synced default", m.root().state.filter.label())
+		}
+		m, _ = press(t, m, "j")
+		if n, ok := m.currentNode(); !ok || !n.isDir || n.path != "sub" {
+			t.Fatalf("cursor after j = %+v, want sub dir", n)
+		}
+		m, _ = press(t, m, "h")
+		if n, ok := m.currentNode(); !ok || !n.folded {
+			t.Fatalf("after h cursor = %+v, want folded sub", n)
+		}
+		return m
+	}
+	hidden := []string{"synced.txt", "sub/folded.txt"}
+
+	mVisible := setup()
+	mVisible, _ = press(t, mVisible, "a")
+	if !mVisible.root().selected["visible.txt"] {
+		t.Fatal("a should select visible.txt")
+	}
+	for _, p := range hidden {
+		if mVisible.root().selected[p] {
+			t.Fatalf("a must not select hidden %s", p)
+		}
+	}
+
+	mAll := setup()
+	mAll, _ = press(t, mAll, "A")
+	for _, p := range append([]string{"visible.txt"}, hidden...) {
+		if !mAll.root().selected[p] {
+			t.Fatalf("A should select %s", p)
+		}
+	}
+	if got, want := len(mAll.selectedFiles()), len(allFilesOf(mAll.root().tops)); got != want {
+		t.Fatalf("after A selected=%d, want all files %d", got, want)
+	}
+	if mAll.root().selected["sub"] {
+		t.Fatal("A must not select folders")
+	}
+}
+
 func TestTabSwitchesRootAndPreservesCursor(t *testing.T) {
 	m := newListModel(t)
 	m, _ = press(t, m, "j")

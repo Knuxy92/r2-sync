@@ -288,6 +288,18 @@ Next: Round 13b — Home probe สถานะ R2 จริง (timeout, ไม�
 - UNVERIFIED: List/LastModified บน bucket จริง + timeout กับ remote ช้าจริง (รอบนี้ stub/Fake ล้วน)
 - Git checkpoint: commit ปิด Step 9 แยกตามก้อน (core engine+config / tui wiring / plan docs) — ดู hash ท้ายรายการนี้ในแชทสรุปงาน
 Next: ผู้ใช้ตรวจไฟล์ AGENTS.md/opencode.jsonc หา secret เองก่อนอนุมัติ Push Config ของจริงครั้งแรก; ลองรันไบนารีจริง (Home probe จะคุย R2 จริงครั้งแรก — ตอนนั้น LastModified ของจริงยัง unverified จนกว่าจะเห็นกับตา)
+### Round 14 — Select All ทุกไฟล์ (main-verified PASS) + diagnose สถานะ server จริง
+- เพิ่มปุ่ม A/shift+a: selectAllFiles() เลือกทุกไฟล์ใน root ไม่สน fold/filter/search (คง a=visible เดิม),
+  help + footer "a/A all"; TestSelectAllFiles + TestSelectAllVisible ผ่าน, go vet/test ทุก package ผ่าน (main รันซ้ำ)
+- ผู้ใช้รายงานว่า Push แล้วโปรแกรมยังบอกว่า server ไม่มีไฟล์ — main เช็ค R2 แบบ read-only
+  (โปรแกรมชั่วคราว cmd/r2diag นับอย่างเดียวแล้วลบออก, working tree สะอาดหลังลบ):
+  Skills/ มี objects=124 ก้อน, manifest มี entries=2; Config/ ว่างเปล่า
+- สาเหตุ: Diff เช็คจาก manifest อย่างเดียว (ออกแบบ Round 4) — 124 ก้อนมาจาก Push ค้างที่ถูก
+  Ctrl+C รอบก่อน (object ขึ้นไปก่อน เขียน manifest ทีหลังสุดเลยไม่ทัน) กลายเป็น orphan ที่ Diff มองไม่เห็น
+  ส่วน manifest 2 ไฟล์มาจาก Push subset ล่าสุดที่ส่งเฉพาะไฟล์ที่เลือก
+- ทางแก้ที่บอกผู้ใช้ (ไม่ต้องแก้โค้ด/ไม่ต้องลบ): เข้า Skills กด A เลือกทุกไฟล์แล้ว Push —
+  engine ข้าม object hash ที่มีแล้วและเขียน manifest ครบทุกไฟล์, เปิดใหม่จะเห็น synced
+Next: รอผู้ใช้ Push ครบด้วย A แล้วเปิดตรวจ synced; ถ้าต้องการฟีเจอร์เช็ค/adopt object กำพร้าโดยตรงเป็นงานแยกค่อย Round ถัดไป
 
 
 

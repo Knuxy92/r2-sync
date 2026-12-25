@@ -765,6 +765,19 @@ func (m Model) selectAllVisible() {
 	}
 }
 
+func (m Model) selectAllFiles() {
+	root := m.root()
+	if root == nil {
+		return
+	}
+	if root.selected == nil {
+		root.selected = make(map[string]bool)
+	}
+	for _, f := range allFilesOf(root.tops) {
+		root.selected[f.path] = true
+	}
+}
+
 func (m Model) cycleFilter() {
 	st := &m.root().state
 	st.filter = st.filter.next()
@@ -1123,6 +1136,8 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.toggleSelectCurrent()
 	case "a":
 		m.selectAllVisible()
+	case "A", "shift+a":
+		m.selectAllFiles()
 	case "/":
 		m.searching = true
 	case "f":
@@ -1414,7 +1429,7 @@ func (m Model) listRender() string {
 	}
 	lines = append(lines, m.separatorLine())
 	lines = append(lines, m.statusLine(len(vis)))
-	lines = append(lines, truncateRunes("j/k move  h/l fold  space select  a all  / search  f filter", w))
+	lines = append(lines, truncateRunes("j/k move  h/l fold  space select  a/A all  / search  f filter", w))
 	lines = append(lines, truncateRunes("p push    P pull    d diff        r refresh        ? help   q quit", w))
 	return strings.Join(lines, "\n")
 }
@@ -1554,6 +1569,7 @@ func (m Model) helpRender() string {
 		"h / l          fold / unfold",
 		"space          select row (folder: all descendants)",
 		"a              select all visible",
+		"A              select all files",
 		"tab/shift+tab  switch root",
 		"/              search (esc clears, enter keeps)",
 		"f              cycle filter",
