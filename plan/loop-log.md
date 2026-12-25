@@ -452,6 +452,15 @@ Next: Round 21 dispatch — subagent สร้าง cmd/r2sharesmoke + รั�
 - Subagent รันจริง 1 รอบ PASS + main รันอิสระอีก 1 รอบ PASS (exit 0 ทั้งคู่): share-file status 200 hash match, share-folder status 200 entries [proj/a.txt, proj/sub/b.txt] (.env กับ node_modules ถูก policy ตัด), revoke แล้ว GET ได้ 404, cleanup remaining=0 — presigned URL, zip ผ่านลิงก์ และ delete บน R2 จริงใช้ได้จริง
 - UNVERIFIED: drag-drop ผ่าน terminal/TUI จริง (smoke ใช้ share.Service ตรง), runtime Linux, presign อายุระดับ 7 วันบน R2 จริง (รอบนี้ใช้ 1h), object หลัง URL หมดอายุค้างใน bucket ต่อตามดีไซน์รอบแรก (ไม่มี auto-cleanup)
 Next: ผู้ใช้ลองโยนไฟล์จริงเข้า terminal ทดสอบ drag-drop + ลิงก์จริง; งานค้างเดิม Push Config จริงครั้งแรกต้องตรวจ secret ใน opencode เองก่อน + approve แยก; auto-cleanup object หมดอายุถ้าต้องการเป็นงานแยก
+### Round 22 — ป้าย Drag Drop บนหน้า Home (ผู้ใช้ขอ)
+คำขอผู้ใช้: "เขียนบอกไว้สักที่หน่อยสิว่า Drag Drop Here To Share File หรือทำเป็นหน้าแยกมาก็ได้" — จากภาพ Home จริง ผู้ใช้หาไม่เจอทางเข้าแชร์ (ไม่มีปุ่มเมนูแชร์ ต้องลากไฟล์วางอย่างเดียว)
+ดีไซน์ที่ล็อกโดย main: ไม่ทำหน้าแยก เพิ่มบรรทัดป้าย drop-zone บน Home เหนือเส้นคั่นก่อน footer ข้อความ "Drag Drop Here To Share File" โทนสีเดียวกับ UI เดิม, truncate ปลอดภัยบนจอแคบ, โชว์ทุกสถานะของ Home (รวมตอน setup-needed), หน้า List และพฤติกรรม drop เดิมไม่แตะ
+Next: Round 22 dispatch — subagent เติมป้ายใน homeRender + เทสต์ Home มีป้าย/jอแคบไม่ panic, main เรนเดอร์ภาพตรวจ + commit
+### Round 22 ผลป้าย Drag Drop (main-verified PASS)
+- homeRender เพิ่มบรรทัด "  Drag Drop Here To Share File" (styleDropHint Bold cyan โทนเดียวกับเมนูที่เลือก) หลัง warnings ก่อนเส้นคั่น โชว์ทุกสถานะ Home (ปกติ/disconnected/setup-needed) ไม่แตะ List หน้าอื่น และพฤติกรรม drop/paste เดิม
+- เทสต์ใหม่ 4 เคส (ปกติ/setup-needed/disconnected/จอแคบ width 10,24); Main รันซ้ำ gofmt/vet/test ทุก package ผ่าน + เรนเดอร์ภาพจริงจาก View.Content ที่ width 80 และ 24 ป้ายอยู่เหนือเส้นคั่นพอดี จอแคบ truncate ไม่ล้น (effectiveWidth clamp ขั้นต่ำ 24 เป็นพฤติกรรมเดิมทุกหน้า ไม่ได้แก้รอบนี้)
+- UNVERIFIED: ป้ายบน terminal จริง (พิสูจน์ระดับเรนเดอร์ในเทสต์) และการลากวางจริงยังรอผู้ใช้ลองเอง
+Next: ผู้ใช้ลองลากไฟล์เข้า terminal จากหน้า Home ได้เลยป้ายบอกไว้แล้ว; งานค้างเดิม Push Config จริงครั้งแรกต้องตรวจ secret ใน opencode เองก่อน + approve แยก
 
 
 
