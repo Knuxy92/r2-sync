@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -22,6 +21,7 @@ import (
 	"r2-sync/internal/config"
 	"r2-sync/internal/localtree"
 	"r2-sync/internal/remote"
+	"r2-sync/internal/sanitize"
 	"r2-sync/internal/syncengine"
 )
 
@@ -36,26 +36,6 @@ var fixtures = []fixture{
 	{rel: "bin/data.bin", data: []byte{0x00, 0xff, 0x01, 0xfe, 0x10, 0x80, 0x7f, 0x42, 0x00, 0x01}},
 }
 
-var (
-	urlRe = regexp.MustCompile("https?://[^ \t\r\n\"]+")
-	sigRe = regexp.MustCompile("(?i)(X-Amz-Signature|X-Amz-Credential|Signature)=[^&\\s\"]+")
-)
-
-// sanitize removes credential values, the endpoint host, and signed-URL
-// material from s so errors are safe to print.
-func sanitize(s string, cfg *config.Config) string {
-	if cfg != nil {
-		for _, v := range []string{cfg.SecretAccessKey, cfg.AccessKeyID, cfg.AccountID, cfg.BucketName, cfg.Endpoint(), strings.TrimPrefix(cfg.Endpoint(), "https://")} {
-			if v != "" {
-				s = strings.ReplaceAll(s, v, "<redacted>")
-			}
-		}
-	}
-	s = sigRe.ReplaceAllString(s, "$1=<redacted>")
-	s = urlRe.ReplaceAllString(s, "<redacted-url>")
-	return s
-}
-
 func hashHex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
@@ -68,7 +48,7 @@ func main() {
 func run() int {
 	cfg, err := config.Load(".env")
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", sanitize(err.Error(), nil))
+		fmt.Fprintln(os.Stderr, "error:", sanitize.String(err.Error(), nil))
 		return 1
 	}
 
@@ -84,7 +64,7 @@ func run() int {
 
 	r2, err := remote.NewR2(cfg)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", sanitize(err.Error(), cfg))
+		fmt.Fprintln(os.Stderr, "error:", sanitize.String(err.Error(), cfg))
 		return 1
 	}
 	syncer := syncengine.NewSyncer(r2)
@@ -94,14 +74,14 @@ func run() int {
 
 	srcDir, err := os.MkdirTemp("", "r2-sync-smoke-src-*")
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", sanitize(err.Error(), cfg))
+		fmt.Fprintln(os.Stderr, "error:", sanitize.String(err.Error(), cfg))
 		return 1
 	}
 	defer os.RemoveAll(srcDir)
 
 	destDir, err := os.MkdirTemp("", "r2-sync-smoke-dest-*")
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", sanitize(err.Error(), cfg))
+		fmt.Fprintln(os.Stderr, "error:", sanitize.String(err.Error(), cfg))
 		return 1
 	}
 	defer os.RemoveAll(destDir)
@@ -110,11 +90,11 @@ func run() int {
 	for _, fx := range fixtures {
 		full := filepath.Join(srcDir, filepath.FromSlash(fx.rel))
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			fmt.Fprintln(os.Stderr, "error:", sanitize(err.Error(), cfg))
+			fmt.Fprintln(os.Stderr, "error:", sanitize.String(err.Error(), cfg))
 			return 1
 		}
 		if err := os.WriteFile(full, fx.data, 0o644); err != nil {
-			fmt.Fprintln(os.Stderr, "error:", sanitize(err.Error(), cfg))
+			fmt.Fprintln(os.Stderr, "error:", sanitize.String(err.Error(), cfg))
 			return 1
 		}
 	}
@@ -125,7 +105,7 @@ func run() int {
 	if ok {
 		entries, err := localtree.Scan(srcRoot)
 		if err != nil {
-			fmt.Println("push1: FAIL scan:", sanitize(err.Error(), cfg))
+			fmt.Println("push1: FAIL scan:", sanitize.String(err.Error(), cfg))
 			ok = false
 		} else if len(entries) != len(fixtures) {
 			fmt.Printf("push1: FAIL scanned %d entries, want %d\n", len(entries), len(fixtures))
@@ -133,13 +113,13 @@ func run() int {
 		} else {
 			plan, err := syncer.Diff(ctx, srcRoot, entries)
 			if err != nil {
-				fmt.Println("push1: FAIL diff:", sanitize(err.Error(), cfg))
+				fmt.Println("push1: FAIL diff:", sanitize.String(err.Error(), cfg))
 				ok = false
 			} else {
 				pushed = true
 				res, err := syncer.Push(ctx, plan)
 				if err != nil {
-					fmt.Println("push1: FAIL:", sanitize(err.Error(), cfg))
+					fmt.Println("push1: FAIL:", sanitize.String(err.Error(), cfg))
 					ok = false
 				} else if res.Uploaded != len(fixtures) {
 					fmt.Printf("push1: FAIL uploaded=%d want %d\n", res.Uploaded, len(fixtures))
@@ -155,15 +135,15 @@ func run() int {
 	if ok {
 		entries, err := localtree.Scan(srcRoot)
 		if err != nil {
-			fmt.Println("push2: FAIL scan:", sanitize(err.Error(), cfg))
+			fmt.Println("push2: FAIL scan:", sanitize.String(err.Error(), cfg))
 			ok = false
 		} else {
 			plan, err := syncer.Diff(ctx, srcRoot, entries)
 			if err != nil {
-				fmt.Println("push2: FAIL diff:", sanitize(err.Error(), cfg))
+				fmt.Println("push2: FAIL diff:", sanitize.String(err.Error(), cfg))
 				ok = false
 			} else if res, err := syncer.Push(ctx, plan); err != nil {
-				fmt.Println("push2: FAIL:", sanitize(err.Error(), cfg))
+				fmt.Println("push2: FAIL:", sanitize.String(err.Error(), cfg))
 				ok = false
 			} else if res.Uploaded != 0 {
 				fmt.Printf("push2: FAIL uploaded=%d want 0\n", res.Uploaded)
@@ -179,16 +159,16 @@ func run() int {
 		destRoot := config.Root{Name: "smoke-pull", LocalPath: destDir, RemotePrefix: prefix}
 		entries, err := localtree.Scan(destRoot)
 		if err != nil {
-			fmt.Println("pull: FAIL scan:", sanitize(err.Error(), cfg))
+			fmt.Println("pull: FAIL scan:", sanitize.String(err.Error(), cfg))
 			ok = false
 		} else if len(entries) != 0 {
 			fmt.Printf("pull: FAIL dest not empty (%d entries)\n", len(entries))
 			ok = false
 		} else if plan, err := syncer.Diff(ctx, destRoot, entries); err != nil {
-			fmt.Println("pull: FAIL diff:", sanitize(err.Error(), cfg))
+			fmt.Println("pull: FAIL diff:", sanitize.String(err.Error(), cfg))
 			ok = false
 		} else if res, err := syncer.Pull(ctx, plan); err != nil {
-			fmt.Println("pull: FAIL:", sanitize(err.Error(), cfg))
+			fmt.Println("pull: FAIL:", sanitize.String(err.Error(), cfg))
 			ok = false
 		} else if res.Downloaded != len(fixtures) || res.Written != len(fixtures) {
 			fmt.Printf("pull: FAIL downloaded=%d written=%d want %d/%d\n", res.Downloaded, res.Written, len(fixtures), len(fixtures))
@@ -234,7 +214,7 @@ func run() int {
 	if pushed {
 		removed, remaining, err := cleanup(ctx, cfg, prefix)
 		if err != nil {
-			fmt.Printf("cleanup: FAIL prefix=%s err=%s\n", prefix, sanitize(err.Error(), cfg))
+			fmt.Printf("cleanup: FAIL prefix=%s err=%s\n", prefix, sanitize.String(err.Error(), cfg))
 		} else if remaining != 0 {
 			fmt.Printf("cleanup: FAIL prefix=%s removed=%d remaining=%d\n", prefix, removed, remaining)
 		} else {

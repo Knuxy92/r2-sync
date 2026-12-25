@@ -18,7 +18,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -26,6 +25,7 @@ import (
 	"r2-sync/internal/config"
 	"r2-sync/internal/customcfg"
 	"r2-sync/internal/remote"
+	"r2-sync/internal/sanitize"
 	"r2-sync/internal/share"
 )
 
@@ -36,26 +36,6 @@ var (
 	envData   = []byte("dummy=should-never-be-shared\n")
 	nodeData  = []byte("console.log('should-never-be-shared')\n")
 )
-
-var (
-	urlRe = regexp.MustCompile("https?://[^ \\t\\r\\n\\\"]+")
-	sigRe = regexp.MustCompile("(?i)(X-Amz-Signature|X-Amz-Credential|Signature)=[^&\\s\\\"]+")
-)
-
-// sanitize removes credential values, the endpoint host, and signed-URL
-// material from s so errors are safe to print.
-func sanitize(s string, cfg *config.Config) string {
-	if cfg != nil {
-		for _, v := range []string{cfg.SecretAccessKey, cfg.AccessKeyID, cfg.AccountID, cfg.BucketName, cfg.Endpoint(), strings.TrimPrefix(cfg.Endpoint(), "https://")} {
-			if v != "" {
-				s = strings.ReplaceAll(s, v, "<redacted>")
-			}
-		}
-	}
-	s = sigRe.ReplaceAllString(s, "$1=<redacted>")
-	s = urlRe.ReplaceAllString(s, "<redacted-url>")
-	return s
-}
 
 func hashHex(data []byte) string {
 	sum := sha256.Sum256(data)
@@ -144,19 +124,19 @@ func main() {
 func run() int {
 	cfg, err := config.Load(config.FindFile(".env"))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", sanitize(err.Error(), nil))
+		fmt.Fprintln(os.Stderr, "error:", sanitize.String(err.Error(), nil))
 		return 1
 	}
 
 	r2, err := remote.NewR2(cfg)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", sanitize(err.Error(), cfg))
+		fmt.Fprintln(os.Stderr, "error:", sanitize.String(err.Error(), cfg))
 		return 1
 	}
 
 	policy, err := customcfg.ResolveShare(&customcfg.File{})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", sanitize(err.Error(), cfg))
+		fmt.Fprintln(os.Stderr, "error:", sanitize.String(err.Error(), cfg))
 		return 1
 	}
 	svc := share.Service{Remote: r2, Policy: policy}
@@ -166,7 +146,7 @@ func run() int {
 
 	tmpDir, err := os.MkdirTemp("", "r2-sync-sharesmoke-*")
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", sanitize(err.Error(), cfg))
+		fmt.Fprintln(os.Stderr, "error:", sanitize.String(err.Error(), cfg))
 		return 1
 	}
 	defer os.RemoveAll(tmpDir)
@@ -185,7 +165,7 @@ func run() int {
 	}
 	for _, fx := range fixtures {
 		if err := writeFixture(fx.path, fx.data); err != nil {
-			fmt.Fprintln(os.Stderr, "error:", sanitize(err.Error(), cfg))
+			fmt.Fprintln(os.Stderr, "error:", sanitize.String(err.Error(), cfg))
 			return 1
 		}
 	}
@@ -200,7 +180,7 @@ func run() int {
 	{
 		res, err := svc.Share(ctx, helloPath, time.Hour, nil)
 		if err != nil {
-			fmt.Println("share-file: FAIL:", sanitize(err.Error(), cfg))
+			fmt.Println("share-file: FAIL:", sanitize.String(err.Error(), cfg))
 			ok = false
 		} else {
 			fileRes = res
@@ -209,7 +189,7 @@ func run() int {
 				fmt.Println("share-file: FAIL empty URL or key outside Share/")
 				ok = false
 			} else if status, body, err := httpGet(ctx, client, res.URL); err != nil {
-				fmt.Println("share-file: FAIL:", sanitize(err.Error(), cfg))
+				fmt.Println("share-file: FAIL:", sanitize.String(err.Error(), cfg))
 				ok = false
 			} else if status != http.StatusOK {
 				fmt.Printf("share-file: FAIL key=%s status=%d\n", res.Key, status)
@@ -227,7 +207,7 @@ func run() int {
 	{
 		res, err := svc.Share(ctx, projDir, time.Hour, nil)
 		if err != nil {
-			fmt.Println("share-folder: FAIL:", sanitize(err.Error(), cfg))
+			fmt.Println("share-folder: FAIL:", sanitize.String(err.Error(), cfg))
 			ok = false
 		} else {
 			folderRes = res
@@ -236,13 +216,13 @@ func run() int {
 				fmt.Println("share-folder: FAIL empty URL or key outside Share/")
 				ok = false
 			} else if status, body, err := httpGet(ctx, client, res.URL); err != nil {
-				fmt.Println("share-folder: FAIL:", sanitize(err.Error(), cfg))
+				fmt.Println("share-folder: FAIL:", sanitize.String(err.Error(), cfg))
 				ok = false
 			} else if status != http.StatusOK {
 				fmt.Printf("share-folder: FAIL key=%s status=%d\n", res.Key, status)
 				ok = false
 			} else if names, aMatch, err := checkFolderZip(body); err != nil {
-				fmt.Println("share-folder: FAIL:", sanitize(err.Error(), cfg))
+				fmt.Println("share-folder: FAIL:", sanitize.String(err.Error(), cfg))
 				ok = false
 			} else {
 				sortedNames := append([]string(nil), names...)
@@ -270,10 +250,10 @@ func run() int {
 		fmt.Println("revoke: FAIL refusing delete outside Share/")
 		ok = false
 	} else if err := deleter.Delete(ctx, fileRes.Key); err != nil {
-		fmt.Println("revoke: FAIL:", sanitize(err.Error(), cfg))
+		fmt.Println("revoke: FAIL:", sanitize.String(err.Error(), cfg))
 		ok = false
 	} else if status, _, err := httpGet(ctx, client, fileRes.URL); err != nil {
-		fmt.Println("revoke: FAIL:", sanitize(err.Error(), cfg))
+		fmt.Println("revoke: FAIL:", sanitize.String(err.Error(), cfg))
 		ok = false
 	} else if status == http.StatusOK {
 		fmt.Printf("revoke: FAIL key=%s status=%d after delete\n", fileRes.Key, status)
@@ -308,7 +288,7 @@ func run() int {
 				continue
 			}
 			if err := deleter.Delete(ctx, key); err != nil {
-				fmt.Println("cleanup: FAIL:", sanitize(err.Error(), cfg))
+				fmt.Println("cleanup: FAIL:", sanitize.String(err.Error(), cfg))
 				cleanupOK = false
 			} else {
 				deleted++
@@ -316,7 +296,7 @@ func run() int {
 		}
 		objs, err := r2.List(ctx, "Share/")
 		if err != nil {
-			fmt.Println("cleanup: FAIL:", sanitize(err.Error(), cfg))
+			fmt.Println("cleanup: FAIL:", sanitize.String(err.Error(), cfg))
 			cleanupOK = false
 		} else {
 			remaining := 0
