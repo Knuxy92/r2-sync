@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,123 +11,136 @@ import (
 	"storage-cf/internal/config"
 )
 
-func TestGuidedSetupTerminalWritesMergedEnv(t *testing.T) {
-	dest := filepath.Join(t.TempDir(), ".env")
-	existing := map[string]string{
-		config.KeyAccessKeyID: "existing-access",
-		config.KeyBucketName:  "existing-bucket",
-	}
-	missing := []string{config.KeySecretAccessKey, config.KeyAccountID}
-	input := "entered-secret-sentinel\r\nentered-account-sentinel\r\n"
-	var out bytes.Buffer
-	err := runGuidedSetup(strings.NewReader(input), &out, dest, true, missing, existing)
-	if err != nil {
-		t.Fatalf("runGuidedSetup: %v", err)
-	}
-	content, err := os.ReadFile(dest)
-	if err != nil {
-		t.Fatalf("read written env: %v", err)
-	}
-	want := strings.Join([]string{
-		"R2_ACCESS_KEY_ID=existing-access",
-		"R2_SECRET_ACCESS_KEY=entered-secret-sentinel",
-		"R2_BUCKET_NAME=existing-bucket",
-		"ACCOUNT_ID=entered-account-sentinel",
-		"",
-	}, "\n")
-	if string(content) != want {
-		t.Errorf("written content = %q, want %q", string(content), want)
-	}
-	for _, leaked := range []string{"entered-secret-sentinel", "entered-account-sentinel", "existing-access", "existing-bucket"} {
-		if strings.Contains(out.String(), leaked) {
-			t.Errorf("program output echoes a value %q: %q", leaked, out.String())
-		}
-	}
-	if !strings.Contains(out.String(), "R2_SECRET_ACCESS_KEY: ") {
-		t.Errorf("output missing secret prompt: %q", out.String())
-	}
-	if strings.Contains(out.String(), "R2_ACCESS_KEY_ID: ") {
-		t.Errorf("output prompted for an existing key: %q", out.String())
-	}
-	if !strings.Contains(out.String(), dest) {
-		t.Errorf("output does not confirm written path %q: %q", dest, out.String())
+func lookupFrom(values map[string]string) func(string) (string, bool) {
+	return func(key string) (string, bool) {
+		v, ok := values[key]
+		return v, ok
 	}
 }
 
-func TestGuidedSetupEmptyAnswerErrorsWithoutWriting(t *testing.T) {
-	dest := filepath.Join(t.TempDir(), ".env")
-	existing := map[string]string{
-		config.KeyBucketName: "existing-bucket",
-		config.KeyAccountID:  "existing-account",
-	}
-	missing := []string{config.KeyAccessKeyID, config.KeySecretAccessKey}
+func TestResolveStartConfigMissingNonTTYPrintsEnglishHintAndWritesNothing(t *testing.T) {
+	envPath := filepath.Join(t.TempDir(), ".env")
+	lookup := lookupFrom(map[string]string{
+		config.KeyAccessKeyID: "env-access-sentinel",
+		config.KeyBucketName:  "env-bucket-sentinel",
+	})
 	var out bytes.Buffer
-	err := runGuidedSetup(strings.NewReader("entered-access-sentinel\n\n"), &out, dest, true, missing, existing)
+	cfg, needsSetup, err := resolveStartConfigWithLookup(envPath, false, &out, lookup)
 	if err == nil {
-		t.Fatal("expected error on empty answer, got nil")
+		t.Fatal("missing non-TTY: want error, got nil")
 	}
-	if !strings.Contains(err.Error(), config.KeySecretAccessKey) {
-		t.Errorf("error %q does not name %s", err.Error(), config.KeySecretAccessKey)
+	if !errors.Is(err, errMissingConfig) {
+		t.Fatalf("err = %v, want errMissingConfig", err)
 	}
-	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
-		t.Errorf("file written after empty answer (stat err = %v)", statErr)
+	if cfg != nil {
+		t.Fatalf("cfg = %v, want nil on non-TTY missing", cfg)
 	}
-	if strings.Contains(out.String(), "entered-access-sentinel") {
-		t.Errorf("program output echoes an entered value: %q", out.String())
+	if !needsSetup {
+		t.Fatal("needsSetup = false, want true")
 	}
-}
-
-func TestGuidedSetupNonTerminalPrintsExampleOnly(t *testing.T) {
-	dest := filepath.Join(t.TempDir(), ".env")
-	existing := map[string]string{
-		config.KeySecretAccessKey: "existing-secret-sentinel",
-		config.KeyBucketName:      "existing-bucket-sentinel",
-	}
-	missing := []string{config.KeyAccessKeyID, config.KeyAccountID}
-	var out bytes.Buffer
-	err := runGuidedSetup(strings.NewReader("ignored-input-sentinel\n"), &out, dest, false, missing, existing)
-	if err == nil {
-		t.Fatal("expected error in non-terminal mode, got nil")
-	}
-	for _, key := range missing {
+	for _, key := range []string{config.KeySecretAccessKey, config.KeyAccountID} {
 		if !strings.Contains(err.Error(), key) {
-			t.Errorf("error %q does not name missing key %q", err.Error(), key)
+			t.Errorf("err %q does not name missing key %q", err.Error(), key)
 		}
 		if !strings.Contains(out.String(), key) {
-			t.Errorf("output does not name missing key %q: %q", key, out.String())
+			t.Errorf("hint does not name missing key %q: %q", key, out.String())
 		}
 	}
 	for _, line := range []string{"R2_ACCESS_KEY_ID=\n", "R2_SECRET_ACCESS_KEY=\n", "R2_BUCKET_NAME=\n", "ACCOUNT_ID=\n"} {
 		if !strings.Contains(out.String(), line) {
-			t.Errorf("output missing example line %q: %q", line, out.String())
+			t.Errorf("hint missing example line %q: %q", line, out.String())
 		}
 	}
-	for _, leaked := range []string{"existing-secret-sentinel", "existing-bucket-sentinel", "ignored-input-sentinel"} {
-		if strings.Contains(out.String(), leaked) {
-			t.Errorf("program output leaks a value %q: %q", leaked, out.String())
+	if !strings.Contains(out.String(), "terminal") {
+		t.Errorf("hint does not mention running in a terminal: %q", out.String())
+	}
+	for _, leaked := range []string{"env-access-sentinel", "env-bucket-sentinel"} {
+		if strings.Contains(out.String(), leaked) || strings.Contains(err.Error(), leaked) {
+			t.Errorf("hint/err leaks a configured value %q", leaked)
 		}
 	}
-	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
-		t.Errorf("file written in non-terminal mode (stat err = %v)", statErr)
+	if _, statErr := os.Stat(envPath); !os.IsNotExist(statErr) {
+		t.Errorf("non-TTY missing wrote a file (stat err = %v)", statErr)
 	}
 }
 
-func TestGuidedSetupEOFMidwayErrorsWithoutPanic(t *testing.T) {
-	dest := filepath.Join(t.TempDir(), ".env")
-	existing := map[string]string{config.KeyAccountID: "existing-account"}
-	missing := []string{config.KeyAccessKeyID, config.KeySecretAccessKey, config.KeyBucketName}
+func TestResolveStartConfigMissingTTYReturnsPartialWithoutHintOrWrite(t *testing.T) {
+	envPath := filepath.Join(t.TempDir(), ".env")
+	lookup := lookupFrom(map[string]string{
+		config.KeyAccessKeyID: "env-access-sentinel",
+		config.KeyBucketName:  "env-bucket-sentinel",
+	})
 	var out bytes.Buffer
-	err := runGuidedSetup(strings.NewReader("entered-access-sentinel\n"), &out, dest, true, missing, existing)
-	if err == nil {
-		t.Fatal("expected error on EOF, got nil")
+	cfg, needsSetup, err := resolveStartConfigWithLookup(envPath, true, &out, lookup)
+	if err != nil {
+		t.Fatalf("missing TTY: %v", err)
 	}
-	if !strings.Contains(err.Error(), config.KeySecretAccessKey) {
-		t.Errorf("error %q does not name %s", err.Error(), config.KeySecretAccessKey)
+	if !needsSetup {
+		t.Fatal("needsSetup = false, want true")
 	}
-	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
-		t.Errorf("file written after EOF (stat err = %v)", statErr)
+	if cfg == nil {
+		t.Fatal("cfg = nil, want partial config for the TUI backend")
 	}
-	if strings.Contains(out.String(), "entered-access-sentinel") {
-		t.Errorf("program output echoes an entered value: %q", out.String())
+	if cfg.AccessKeyID != "env-access-sentinel" || cfg.BucketName != "env-bucket-sentinel" {
+		t.Fatalf("partial cfg lost existing values: %s", cfg.String())
+	}
+	wantMissing := []string{config.KeySecretAccessKey, config.KeyAccountID}
+	if strings.Join(cfg.Missing(), ",") != strings.Join(wantMissing, ",") {
+		t.Fatalf("partial Missing = %v, want %v", cfg.Missing(), wantMissing)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("TTY missing printed %q, want no terminal hint", out.String())
+	}
+	if _, statErr := os.Stat(envPath); !os.IsNotExist(statErr) {
+		t.Errorf("TTY resolve wrote a file before the TUI (stat err = %v)", statErr)
+	}
+}
+
+func TestResolveStartConfigComplete(t *testing.T) {
+	envPath := filepath.Join(t.TempDir(), ".env")
+	lookup := lookupFrom(map[string]string{
+		config.KeyAccessKeyID:     "access-value",
+		config.KeySecretAccessKey: "secret-value",
+		config.KeyBucketName:      "bucket-value",
+		config.KeyAccountID:       "0123456789abcdef0123456789abcdef",
+	})
+	var out bytes.Buffer
+	cfg, needsSetup, err := resolveStartConfigWithLookup(envPath, false, &out, lookup)
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if needsSetup {
+		t.Fatal("needsSetup = true, want false for complete config")
+	}
+	if cfg == nil || len(cfg.Missing()) != 0 {
+		t.Fatalf("cfg = %v, want complete config", cfg)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("complete config printed %q", out.String())
+	}
+}
+
+func TestResolveStartConfigParseErrorIsNotMissingHint(t *testing.T) {
+	for _, isTTY := range []bool{false, true} {
+		envPath := filepath.Join(t.TempDir(), ".env")
+		// A single line over the parser buffer limit makes readDotEnv fail.
+		long := strings.Repeat("x", 1024*1024+4096) + "\n"
+		if err := os.WriteFile(envPath, []byte(long), 0o600); err != nil {
+			t.Fatalf("write oversized env: %v", err)
+		}
+		var out bytes.Buffer
+		cfg, needsSetup, err := resolveStartConfigWithLookup(envPath, isTTY, &out, lookupFrom(nil))
+		if err == nil {
+			t.Fatalf("isTTY=%v: parse error: want error, got nil", isTTY)
+		}
+		if errors.Is(err, errMissingConfig) {
+			t.Fatalf("isTTY=%v: parse error reported as missing config: %v", isTTY, err)
+		}
+		if cfg != nil || needsSetup {
+			t.Fatalf("isTTY=%v: cfg=%v needsSetup=%v, want nil/false", isTTY, cfg, needsSetup)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("isTTY=%v: parse error printed hint %q, want nothing (error goes to stderr in main)", isTTY, out.String())
+		}
 	}
 }

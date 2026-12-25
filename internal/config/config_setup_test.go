@@ -162,3 +162,49 @@ func TestWriteEnvFileNewlineValueErrorsNamingKey(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateValue(t *testing.T) {
+	tests := []struct {
+		name  string
+		key   string
+		value string
+		want  string
+	}{
+		{name: "access ok", key: KeyAccessKeyID, value: "dummy-access-key-123", want: ""},
+		{name: "secret with symbols ok", key: KeySecretAccessKey, value: "AbC+-=_/123xyz", want: ""},
+		{name: "account ok", key: KeyAccountID, value: "0123456789abcdef0123456789abcdef", want: ""},
+		{name: "bucket ok", key: KeyBucketName, value: "my-bucket-1", want: ""},
+		{name: "legacy bucket ok", key: "R2_BUGET_NAME", value: "my-bucket-1", want: ""},
+		{name: "unknown key empty ok", key: "OTHER_KEY", value: "", want: ""},
+		{name: "unknown key anything ok", key: "OTHER_KEY", value: "a b/c", want: ""},
+
+		{name: "access empty", key: KeyAccessKeyID, value: "", want: "must not be empty"},
+		{name: "secret empty", key: KeySecretAccessKey, value: "", want: "must not be empty"},
+		{name: "account empty", key: KeyAccountID, value: "", want: "must not be empty"},
+		{name: "bucket empty", key: KeyBucketName, value: "", want: "must not be empty"},
+		{name: "legacy bucket empty", key: "R2_BUGET_NAME", value: "", want: "must not be empty"},
+		{name: "access whitespace only", key: KeyAccessKeyID, value: "  \t ", want: "must not be empty"},
+
+		{name: "access inner space", key: KeyAccessKeyID, value: "abc def", want: "must not contain spaces"},
+		{name: "secret inner tab", key: KeySecretAccessKey, value: "abc\tdef", want: "must not contain spaces"},
+
+		{name: "account too short", key: KeyAccountID, value: "0123456789abcdef0123456789abcde", want: "must be 32 hex characters"},
+		{name: "account too long 33", key: KeyAccountID, value: "0123456789abcdef0123456789abcdef0", want: "must be 32 hex characters"},
+		{name: "account non hex g", key: KeyAccountID, value: "0123456789abcdef0123456789abcdeg", want: "must be 32 hex characters"},
+
+		{name: "bucket too short 2", key: KeyBucketName, value: "ab", want: "must be 3-63 characters"},
+		{name: "bucket too long 64", key: KeyBucketName, value: strings.Repeat("a", 64), want: "must be 3-63 characters"},
+		{name: "bucket slash", key: KeyBucketName, value: "my/bucket", want: "must not contain spaces or slashes"},
+		{name: "bucket backslash", key: KeyBucketName, value: "my\\bucket", want: "must not contain spaces or slashes"},
+		{name: "bucket space", key: KeyBucketName, value: "my bucket", want: "must not contain spaces or slashes"},
+		{name: "legacy bucket too short", key: "R2_BUGET_NAME", value: "ab", want: "must be 3-63 characters"},
+		{name: "legacy bucket space", key: "R2_BUGET_NAME", value: "my bucket", want: "must not contain spaces or slashes"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ValidateValue(tc.key, tc.value); got != tc.want {
+				t.Errorf("ValidateValue(%q, %q) = %q, want %q", tc.key, tc.value, got, tc.want)
+			}
+		})
+	}
+}

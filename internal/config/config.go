@@ -73,6 +73,47 @@ func (c *Config) Missing() []string {
 	return missing
 }
 
+// ValidateValue checks a single setup value for key and returns "" when
+// it is acceptable, otherwise a short error message naming the problem
+// (never the value itself). Unknown keys always pass. This is a UI/backend
+// layer check only; WriteEnvFile keeps its own empty/newline checks.
+func ValidateValue(key, value string) string {
+	trimmed := strings.TrimSpace(value)
+	switch key {
+	case KeyAccessKeyID, KeySecretAccessKey:
+		if trimmed == "" {
+			return "must not be empty"
+		}
+		if strings.ContainsAny(trimmed, " \t") {
+			return "must not contain spaces"
+		}
+	case KeyAccountID:
+		if trimmed == "" {
+			return "must not be empty"
+		}
+		if len(trimmed) != 32 {
+			return "must be 32 hex characters"
+		}
+		for _, r := range trimmed {
+			isHex := (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
+			if !isHex {
+				return "must be 32 hex characters"
+			}
+		}
+	case KeyBucketName, keyBucketNameAlias:
+		if trimmed == "" {
+			return "must not be empty"
+		}
+		if len(trimmed) < 3 || len(trimmed) > 63 {
+			return "must be 3-63 characters"
+		}
+		if strings.ContainsAny(trimmed, " \t/\\") {
+			return "must not contain spaces or slashes"
+		}
+	}
+	return ""
+}
+
 // Root is one default sync root: a local folder mapped to a remote prefix.
 // Include lists the only files synced when non-empty; empty means all files.
 type Root struct {

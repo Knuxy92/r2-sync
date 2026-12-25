@@ -12,15 +12,24 @@ import (
 // record the paths they receive and emit one ProgressDTO per path; when
 // block is set, Push waits for ctx cancellation instead.
 type fakeBackend struct {
-	mu        sync.Mutex
-	home      HomeData
-	planFn    func(call int, rootIndex int) ([]EntryDTO, error)
-	planCalls int
-	pushPaths []string
-	pullPaths []string
-	block     bool
-	started   chan struct{}
-	startOnce sync.Once
+	mu          sync.Mutex
+	home        HomeData
+	planFn      func(call int, rootIndex int) ([]EntryDTO, error)
+	planCalls   int
+	pushPaths   []string
+	pullPaths   []string
+	block       bool
+	started     chan struct{}
+	startOnce   sync.Once
+	homeCalls   int
+	setupData   SetupData
+	setupCalls  int
+	saveCalls   int
+	savedValues map[string]string
+	saveErr     error
+	saveBlock   bool
+	saveStarted chan struct{}
+	saveOnce    sync.Once
 }
 
 func newFakeBackend() *fakeBackend {
@@ -32,7 +41,8 @@ func newFakeBackend() *fakeBackend {
 				{Title: "Skills", DisplayPath: "~/.agents/skills", RootIndex: 0},
 			},
 		},
-		started: make(chan struct{}),
+		started:     make(chan struct{}),
+		saveStarted: make(chan struct{}),
 	}
 }
 
@@ -40,7 +50,17 @@ func (f *fakeBackend) Home(ctx context.Context) (HomeData, error) {
 	if err := ctx.Err(); err != nil {
 		return HomeData{}, err
 	}
-	return f.home, nil
+	f.mu.Lock()
+	f.homeCalls++
+	home := f.home
+	f.mu.Unlock()
+	return home, nil
+}
+
+func (f *fakeBackend) homeCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.homeCalls
 }
 
 func (f *fakeBackend) Plan(ctx context.Context, rootIndex int) ([]EntryDTO, error) {
@@ -97,6 +117,72 @@ func (f *fakeBackend) Pull(ctx context.Context, rootIndex int, paths []string, o
 		}
 	}
 	return OpResult{Downloaded: len(paths)}, nil
+}
+
+func (f *fakeBackend) Setup(ctx context.Context) (SetupData, error) {
+	if err := ctx.Err(); err != nil {
+		return SetupData{}, err
+	}
+	f.mu.Lock()
+	f.setupCalls++
+	data := f.setupData
+	f.mu.Unlock()
+	if len(data.Fields) == 0 {
+		f.mu.Lock()
+		missing := append([]string(nil), f.home.Missing...)
+		f.mu.Unlock()
+		return SetupData{Missing: missing}, nil
+	}
+	return data, nil
+}
+
+func (f *fakeBackend) saveCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.saveCalls
+}
+
+func (f *fakeBackend) saved() map[string]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]string, len(f.savedValues))
+	for k, v := range f.savedValues {
+		out[k] = v
+	}
+	return out
+}
+
+func (f *fakeBackend) SaveSetup(ctx context.Context, values map[string]string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.saveCalls++
+	f.savedValues = make(map[string]string, len(values))
+	for k, v := range values {
+		f.savedValues[k] = v
+	}
+	saveErr := f.saveErr
+	block := f.saveBlock
+	f.mu.Unlock()
+	if block {
+		if f.saveStarted != nil {
+			f.saveOnce.Do(func() { close(f.saveStarted) })
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if saveErr != nil {
+		return saveErr
+	}
+	// Simulate the real backend: after a successful save the config is
+	// complete and Home probes connected again.
+	f.mu.Lock()
+	f.home.SetupNeeded = false
+	f.home.Missing = nil
+	f.home.Connected = true
+	f.mu.Unlock()
+	return nil
 }
 
 func newFakeHomeModel(t *testing.T, f *fakeBackend) Model {
@@ -389,5 +475,34 @@ func TestFakeBackendNothingToPush(t *testing.T) {
 	}
 	if !strings.Contains(m.statusMsg, "nothing to push") {
 		t.Fatalf("statusMsg = %q, want nothing to push", m.statusMsg)
+	}
+}
+
+func TestMockBackendSetupFields(t *testing.T) {
+	data, err := MockBackend{}.Setup(context.Background())
+	if err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	wantKeys := []string{"R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_NAME", "ACCOUNT_ID"}
+	if len(data.Fields) != len(wantKeys) {
+		t.Fatalf("Setup fields = %+v, want %d canonical fields", data.Fields, len(wantKeys))
+	}
+	for i, f := range data.Fields {
+		if f.Key != wantKeys[i] {
+			t.Errorf("field %d Key = %q, want %q", i, f.Key, wantKeys[i])
+		}
+		if !f.Required {
+			t.Errorf("field %s Required = false, want true", f.Key)
+		}
+		if f.Value != "" {
+			t.Errorf("field %s Value = %q, want empty", f.Key, f.Value)
+		}
+		wantMasked := f.Key == "R2_SECRET_ACCESS_KEY"
+		if f.Masked != wantMasked {
+			t.Errorf("field %s Masked = %v, want %v", f.Key, f.Masked, wantMasked)
+		}
+	}
+	if err := (MockBackend{}).SaveSetup(context.Background(), map[string]string{}); err != nil {
+		t.Errorf("SaveSetup: %v, want nil", err)
 	}
 }

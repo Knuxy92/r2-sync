@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -60,7 +62,7 @@ func setupBackend(t *testing.T) (*backend, *syncengine.Syncer, string, []config.
 	roots, entries := assembleRoots(builtin, resolved, home)
 	syncer := syncengine.NewSyncer(remote.NewFake())
 	cfg := &config.Config{AccessKeyID: "dummy-access", SecretAccessKey: "dummy-secret", BucketName: "dummy-bucket", AccountID: "dummy-account"}
-	b := newBackend(syncer, roots, entries, home, cfg)
+	b := newBackend(syncer, roots, entries, home, cfg, filepath.Join(home, ".env"))
 	return b, syncer, home, roots
 }
 
@@ -366,4 +368,296 @@ func TestBackendPlanErrorSanitized(t *testing.T) {
 			t.Errorf("error leaks %q: %v", secret, err)
 		}
 	}
+}
+
+const (
+	setupValidAccess  = "test-access-123"
+	setupValidSecret  = "testSecret+-=_/xyz123"
+	setupValidBucket  = "test-bucket-1"
+	setupValidAccount = "0123456789abcdef0123456789abcdef"
+)
+
+func clearR2Env(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{config.KeyAccessKeyID, config.KeySecretAccessKey, config.KeyBucketName, "R2_BUGET_NAME", config.KeyAccountID} {
+		t.Setenv(key, "")
+	}
+}
+
+// setupBackendForSetup builds a backend over the usual temp roots but with
+// the given cfg/envPath and a nil remote, like main would before setup.
+func setupBackendForSetup(t *testing.T, cfg *config.Config, envPath string) *backend {
+	t.Helper()
+	b, _, _, _ := setupBackend(t)
+	b.cfg = cfg
+	b.envPath = envPath
+	b.syncer = syncengine.NewSyncer(nil)
+	return b
+}
+
+func validSetupValues() map[string]string {
+	return map[string]string{
+		config.KeyAccessKeyID:     setupValidAccess,
+		config.KeySecretAccessKey: setupValidSecret,
+		config.KeyBucketName:      setupValidBucket,
+		config.KeyAccountID:       setupValidAccount,
+	}
+}
+
+// (ก) Configขาด secret+account (LoadPartial จาก .env temp, syncer=NewSyncer(nil)):
+// Home ต้องบอก setup-needed โดยไม่ probe, Plan/Push/Pull กันไว้, Setup prefill เฉพาะ non-secret.
+func TestBackendHomeSetupNeededWhenConfigIncomplete(t *testing.T) {
+	clearR2Env(t)
+	envPath := filepath.Join(t.TempDir(), ".env")
+	writeTestFile(t, envPath, "R2_ACCESS_KEY_ID=present-access-123\nR2_BUCKET_NAME=present-bucket-1\n")
+	partial, err := config.LoadPartial(envPath)
+	if err != nil {
+		t.Fatalf("LoadPartial: %v", err)
+	}
+	wantMissing := []string{config.KeySecretAccessKey, config.KeyAccountID}
+	if got := partial.Missing(); !slices.Equal(got, wantMissing) {
+		t.Fatalf("partial.Missing() = %v, want %v", got, wantMissing)
+	}
+	b := setupBackendForSetup(t, partial, envPath)
+	ctx := context.Background()
+
+	data, err := b.Home(ctx)
+	if err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+	if data.Connected {
+		t.Error("Home Connected = true, want false when setup needed")
+	}
+	if !data.SetupNeeded {
+		t.Error("Home SetupNeeded = false, want true")
+	}
+	if !slices.Equal(data.Missing, wantMissing) {
+		t.Errorf("Home Missing = %v, want %v", data.Missing, wantMissing)
+	}
+	if len(data.Entries) == 0 {
+		t.Error("Home Entries empty, want entries as before")
+	}
+
+	if _, err := b.Plan(ctx, 0); err == nil || err.Error() != "R2 not configured" {
+		t.Errorf("Plan error = %v, want %q", err, "R2 not configured")
+	}
+	if _, err := b.Push(ctx, 0, []string{"a.txt"}, nil); err == nil || err.Error() != "R2 not configured" {
+		t.Errorf("Push error = %v, want %q", err, "R2 not configured")
+	}
+	if _, err := b.Pull(ctx, 0, []string{"a.txt"}, nil); err == nil || err.Error() != "R2 not configured" {
+		t.Errorf("Pull error = %v, want %q", err, "R2 not configured")
+	}
+
+	setup, err := b.Setup(ctx)
+	if err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	if !slices.Equal(setup.Missing, wantMissing) {
+		t.Errorf("Setup Missing = %v, want %v", setup.Missing, wantMissing)
+	}
+	wantKeys := []string{config.KeyAccessKeyID, config.KeySecretAccessKey, config.KeyBucketName, config.KeyAccountID}
+	wantValues := map[string]string{
+		config.KeyAccessKeyID:     "present-access-123",
+		config.KeySecretAccessKey: "",
+		config.KeyBucketName:      "present-bucket-1",
+		config.KeyAccountID:       "",
+	}
+	if len(setup.Fields) != len(wantKeys) {
+		t.Fatalf("Setup Fields = %+v, want %d", setup.Fields, len(wantKeys))
+	}
+	for i, f := range setup.Fields {
+		if f.Key != wantKeys[i] {
+			t.Errorf("field %d Key = %q, want %q", i, f.Key, wantKeys[i])
+		}
+		if f.Value != wantValues[f.Key] {
+			t.Errorf("field %s Value = %q, want %q", f.Key, f.Value, wantValues[f.Key])
+		}
+		if !f.Required {
+			t.Errorf("field %s Required = false, want true", f.Key)
+		}
+		wantMasked := f.Key == config.KeySecretAccessKey
+		if f.Masked != wantMasked {
+			t.Errorf("field %s Masked = %v, want %v", f.Key, f.Masked, wantMasked)
+		}
+	}
+
+	// No probe while setup is needed, even with a remote present.
+	calls := 0
+	b.syncer.Remote = &listStubRemote{Fake: remote.NewFake(), listFn: func(prefix string) ([]remote.Object, error) {
+		calls++
+		return nil, nil
+	}}
+	if _, err := b.Home(ctx); err != nil {
+		t.Fatalf("Home with stub remote: %v", err)
+	}
+	if calls != 0 {
+		t.Errorf("remote List called %d times, want 0 while setup needed", calls)
+	}
+}
+
+// (ข) SaveSetup กรอกครบลง temp envPath ที่ยังไม่มีไฟล์: .env เกิดใหม่ 4 key,
+// secret ตรงที่กรอก, Home หลังบันทึกไม่ setup-needed แล้ว.
+func TestBackendSaveSetupWritesEnvAndReloads(t *testing.T) {
+	clearR2Env(t)
+	envPath := filepath.Join(t.TempDir(), ".env")
+	b := setupBackendForSetup(t, nil, envPath)
+	ctx := context.Background()
+
+	if err := b.SaveSetup(ctx, validSetupValues()); err != nil {
+		t.Fatalf("SaveSetup: %v", err)
+	}
+	if b.cfg == nil || b.cfg.SecretAccessKey != setupValidSecret {
+		t.Fatalf("after SaveSetup cfg secret mismatch: %s", b.cfg.String())
+	}
+	if _, ok := b.syncer.Remote.(*remote.R2); !ok {
+		t.Fatalf("after SaveSetup Remote = %T, want *remote.R2 from NewR2", b.syncer.Remote)
+	}
+
+	content, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read written env: %v", err)
+	}
+	for key, val := range validSetupValues() {
+		if !strings.Contains(string(content), key+"="+val+"\n") {
+			t.Errorf("written env missing %s=<submitted value>", key)
+		}
+	}
+	if got := len(strings.Fields(string(content))); got != 4 {
+		t.Errorf("written env has %d fields, want 4 keys:\n%s", got, content)
+	}
+	reloaded, err := config.LoadPartial(envPath)
+	if err != nil {
+		t.Fatalf("LoadPartial(written): %v", err)
+	}
+	if reloaded.SecretAccessKey != setupValidSecret || reloaded.AccessKeyID != setupValidAccess || reloaded.BucketName != setupValidBucket || reloaded.AccountID != setupValidAccount {
+		t.Errorf("reloaded config mismatch: %s", reloaded.String())
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(envPath)
+		if err != nil {
+			t.Fatalf("stat written env: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Errorf("written env perm = %o, want 600", perm)
+		}
+	}
+
+	// SaveSetup replaced Remote with a real R2 adapter (NewR2 constructor
+	// does no I/O). Swap in Fake before Home so the probe never touches
+	// the real network in tests.
+	b.syncer.Remote = remote.NewFake()
+	data, err := b.Home(ctx)
+	if err != nil {
+		t.Fatalf("Home after SaveSetup: %v", err)
+	}
+	if data.SetupNeeded {
+		t.Error("Home SetupNeeded = true after SaveSetup, want false")
+	}
+	if len(data.Missing) != 0 {
+		t.Errorf("Home Missing = %v after SaveSetup, want empty", data.Missing)
+	}
+	if !data.Connected {
+		t.Error("Home Connected = false after SaveSetup with Fake, want true")
+	}
+}
+
+// (ค) SaveSetup ส่ง secret ว่าง (มีแต่ช่องว่าง) ตอนมี secret เดิม: ค่าเดิมคงอยู่.
+func TestBackendSaveSetupEmptySecretKeepsExisting(t *testing.T) {
+	clearR2Env(t)
+	envPath := filepath.Join(t.TempDir(), ".env")
+	existing := &config.Config{
+		AccessKeyID:     "existing-access-123",
+		SecretAccessKey: "existingSecret+-=_/123",
+		BucketName:      "existing-bucket-1",
+		AccountID:       setupValidAccount,
+	}
+	b := setupBackendForSetup(t, existing, envPath)
+	values := validSetupValues()
+	values[config.KeySecretAccessKey] = "   "
+	if err := b.SaveSetup(context.Background(), values); err != nil {
+		t.Fatalf("SaveSetup: %v", err)
+	}
+	if b.cfg.SecretAccessKey != existing.SecretAccessKey {
+		t.Errorf("cfg secret changed from existing after empty submit")
+	}
+	reloaded, err := config.LoadPartial(envPath)
+	if err != nil {
+		t.Fatalf("LoadPartial(written): %v", err)
+	}
+	if reloaded.SecretAccessKey != existing.SecretAccessKey {
+		t.Errorf("written secret not the existing value")
+	}
+	if reloaded.AccessKeyID != setupValidAccess {
+		t.Errorf("written access = %q, want submitted %q", reloaded.AccessKeyID, setupValidAccess)
+	}
+}
+
+// (ง) SaveSetup account hex ผิด: error ชื่อ ACCOUNT_ID และไฟล์เดิมไม่ถูกเขียนทับ.
+func TestBackendSaveSetupInvalidAccountDoesNotOverwrite(t *testing.T) {
+	clearR2Env(t)
+	envPath := filepath.Join(t.TempDir(), ".env")
+	before := "R2_ACCESS_KEY_ID=old-access\nR2_SECRET_ACCESS_KEY=old-secret\nR2_BUCKET_NAME=old-bucket\nACCOUNT_ID=" + setupValidAccount + "\n"
+	writeTestFile(t, envPath, before)
+	existing := &config.Config{AccessKeyID: "old-access", SecretAccessKey: "old-secret", BucketName: "old-bucket", AccountID: setupValidAccount}
+	b := setupBackendForSetup(t, existing, envPath)
+
+	values := validSetupValues()
+	values[config.KeyAccountID] = "not-hex-account"
+	err := b.SaveSetup(context.Background(), values)
+	if err == nil {
+		t.Fatal("SaveSetup with bad account: want error, got nil")
+	}
+	if !strings.HasPrefix(err.Error(), config.KeyAccountID+":") {
+		t.Errorf("SaveSetup error = %q, want ACCOUNT_ID prefix", err.Error())
+	}
+	if !strings.Contains(err.Error(), "must be 32 hex characters") {
+		t.Errorf("SaveSetup error = %q, want hex message", err.Error())
+	}
+	if strings.Contains(err.Error(), "not-hex-account") {
+		t.Errorf("SaveSetup error leaks submitted value: %q", err.Error())
+	}
+	after, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read env after rejected SaveSetup: %v", err)
+	}
+	if string(after) != before {
+		t.Errorf("env file overwritten by rejected SaveSetup:\nbefore:%q\nafter:%q", before, after)
+	}
+	if b.cfg.AccountID != setupValidAccount {
+		t.Errorf("cfg changed after rejected SaveSetup")
+	}
+}
+
+// (จ) SaveSetup ขาด key ที่ไม่กรอกเลย: error ชื่อ key แรกที่ขาดตาม canonical.
+func TestBackendSaveSetupMissingKeyErrorOrder(t *testing.T) {
+	t.Run("access is first canonical missing", func(t *testing.T) {
+		clearR2Env(t)
+		envPath := filepath.Join(t.TempDir(), ".env")
+		b := setupBackendForSetup(t, nil, envPath)
+		values := map[string]string{
+			config.KeyBucketName: setupValidBucket,
+			config.KeyAccountID:  setupValidAccount,
+		}
+		err := b.SaveSetup(context.Background(), values)
+		if err == nil || err.Error() != config.KeyAccessKeyID+": must not be empty" {
+			t.Fatalf("SaveSetup error = %v, want first canonical missing key", err)
+		}
+	})
+	t.Run("account is first missing after earlier keys supplied", func(t *testing.T) {
+		clearR2Env(t)
+		envPath := filepath.Join(t.TempDir(), ".env")
+		b := setupBackendForSetup(t, nil, envPath)
+		values := map[string]string{
+			config.KeyAccessKeyID:     setupValidAccess,
+			config.KeySecretAccessKey: setupValidSecret,
+			config.KeyBucketName:      setupValidBucket,
+		}
+		err := b.SaveSetup(context.Background(), values)
+		if err == nil || err.Error() != config.KeyAccountID+": must not be empty" {
+			t.Fatalf("SaveSetup error = %v, want ACCOUNT_ID missing", err)
+		}
+		if _, statErr := os.Stat(envPath); !os.IsNotExist(statErr) {
+			t.Errorf("env file created after rejected SaveSetup (stat err = %v)", statErr)
+		}
+	})
 }

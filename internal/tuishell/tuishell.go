@@ -7,6 +7,7 @@ package tuishell
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -106,6 +107,7 @@ const (
 	modeModal
 	modeProgress
 	modeResult
+	modeSetup
 )
 
 // builtinRootCount is how many roots tab/shift+tab cycle between
@@ -176,6 +178,25 @@ type opDoneMsg struct {
 	cancelled bool
 }
 
+type setupLoadedMsg struct {
+	seq  int
+	data SetupData
+	err  error
+}
+
+type setupSavedMsg struct {
+	seq int
+	err error
+}
+
+type setupFieldState struct {
+	key      string
+	label    string
+	masked   bool
+	required bool
+	value    string
+}
+
 type progressState struct {
 	action  actionKind
 	targets []*node
@@ -211,12 +232,15 @@ type Model struct {
 	width   int
 	height  int
 
-	entries      []HomeEntry
-	homeCursor   int
-	homeLoaded   bool
-	homeConn     bool
-	homeUserName string
-	homeLastSync time.Time
+	entries         []HomeEntry
+	homeCursor      int
+	homeLoaded      bool
+	homeConn        bool
+	homeUserName    string
+	homeLastSync    time.Time
+	homeSetupNeeded bool
+	homeMissing     []string
+	homeNotice      string
 
 	mode       screenMode
 	action     actionKind
@@ -234,6 +258,14 @@ type Model struct {
 	progCh    chan ProgressDTO
 	opCmd     tea.Cmd
 	readerCmd tea.Cmd
+
+	setupFields []setupFieldState
+	setupFocus  int
+	setupErr    string
+	setupBusy   bool
+	setupSeq    int
+	setupCancel context.CancelFunc
+	setupCmd    tea.Cmd
 }
 
 var _ tea.Model = Model{}
@@ -248,6 +280,10 @@ func New(backend Backend) Model {
 }
 
 func (m Model) Init() tea.Cmd {
+	return m.homeLoadCmd()
+}
+
+func (m Model) homeLoadCmd() tea.Cmd {
 	if m.backend == nil {
 		return nil
 	}
@@ -255,6 +291,19 @@ func (m Model) Init() tea.Cmd {
 	return func() tea.Msg {
 		data, err := b.Home(context.Background())
 		return homeLoadedMsg{data: data, err: err}
+	}
+}
+
+func (m *Model) openSetupCmd() tea.Cmd {
+	if m.backend == nil {
+		return nil
+	}
+	m.setupSeq++
+	seq := m.setupSeq
+	b := m.backend
+	return func() tea.Msg {
+		data, err := b.Setup(context.Background())
+		return setupLoadedMsg{seq: seq, data: data, err: err}
 	}
 }
 
@@ -372,6 +421,8 @@ func (m *Model) applyHome(data HomeData) {
 	m.homeConn = data.Connected
 	m.homeUserName = data.UserName
 	m.homeLastSync = data.LastSync
+	m.homeSetupNeeded = data.SetupNeeded
+	m.homeMissing = append([]string(nil), data.Missing...)
 	maxIdx := -1
 	for _, e := range data.Entries {
 		if e.RootIndex > maxIdx {
@@ -827,6 +878,60 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.applyHome(msg.data)
 		return m, nil
+	case setupLoadedMsg:
+		if msg.seq != m.setupSeq {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.mode = modeHome
+			m.statusMsg = msg.err.Error()
+			return m, nil
+		}
+		m.mode = modeSetup
+		m.searching = false
+		m.help = false
+		m.setupFields = make([]setupFieldState, 0, len(msg.data.Fields))
+		for _, f := range msg.data.Fields {
+			m.setupFields = append(m.setupFields, setupFieldState{
+				key: f.Key, label: f.Label, masked: f.Masked, required: f.Required, value: f.Value,
+			})
+		}
+		m.setupFocus = 0
+		m.setupErr = ""
+		m.setupBusy = false
+		return m, nil
+	case setupSavedMsg:
+		if msg.seq != m.setupSeq {
+			return m, nil
+		}
+		m.setupBusy = false
+		m.setupCancel = nil
+		m.setupCmd = nil
+		if msg.err != nil {
+			m.mode = modeSetup
+			if errors.Is(msg.err, context.Canceled) || errors.Is(msg.err, context.DeadlineExceeded) {
+				m.setupErr = "Save cancelled"
+				return m, nil
+			}
+			m.setupErr = msg.err.Error()
+			if idx := strings.Index(msg.err.Error(), ": "); idx > 0 {
+				key := msg.err.Error()[:idx]
+				for i, f := range m.setupFields {
+					if f.key == key {
+						m.setupFocus = i
+						break
+					}
+				}
+			}
+			return m, nil
+		}
+		m.mode = modeHome
+		m.setupFields = nil
+		m.setupFocus = 0
+		m.setupErr = ""
+		m.statusMsg = ""
+		m.homeNotice = "Settings saved to .env"
+		return m, m.homeLoadCmd()
 	case planLoadedMsg:
 		m.applyPlan(msg)
 		return m, nil
@@ -947,6 +1052,142 @@ func (m *Model) startOpCmd() tea.Cmd {
 	return tea.Batch(reader, opCmd)
 }
 
+// setupFieldError mirrors config.ValidateValue's rules and messages for
+// the shell (the shell imports no config package). It returns "" when the
+// value is acceptable, otherwise "<KEY>: <msg>". An empty value on a
+// non-required field passes: the backend keeps the existing value then.
+func setupFieldError(f setupFieldState) string {
+	trimmed := strings.TrimSpace(f.value)
+	if trimmed == "" {
+		if f.required {
+			return f.key + ": must not be empty"
+		}
+		return ""
+	}
+	switch f.key {
+	case "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY":
+		if strings.ContainsAny(trimmed, " \t") {
+			return f.key + ": must not contain spaces"
+		}
+	case "ACCOUNT_ID":
+		if len(trimmed) != 32 {
+			return f.key + ": must be 32 hex characters"
+		}
+		for _, r := range trimmed {
+			isHex := (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
+			if !isHex {
+				return f.key + ": must be 32 hex characters"
+			}
+		}
+	case "R2_BUCKET_NAME", "R2_BUGET_NAME":
+		if len(trimmed) < 3 || len(trimmed) > 63 {
+			return f.key + ": must be 3-63 characters"
+		}
+		if strings.ContainsAny(trimmed, " \t/\\") {
+			return f.key + ": must not contain spaces or slashes"
+		}
+	}
+	return ""
+}
+
+func (m Model) updateSetupKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
+	if m.setupBusy {
+		if key == "esc" && m.setupCancel != nil {
+			m.setupCancel()
+		}
+		return m, nil
+	}
+	if len(m.setupFields) == 0 {
+		if key == "esc" {
+			m.mode = modeHome
+			m.setupErr = ""
+		}
+		return m, nil
+	}
+	if m.setupFocus < 0 || m.setupFocus >= len(m.setupFields) {
+		m.setupFocus = 0
+	}
+
+	move := func(delta int) {
+		if errText := setupFieldError(m.setupFields[m.setupFocus]); errText != "" {
+			m.setupErr = errText
+			return
+		}
+		m.setupErr = ""
+		n := len(m.setupFields)
+		m.setupFocus = ((m.setupFocus+delta)%n + n) % n
+	}
+
+	switch key {
+	case "esc":
+		m.mode = modeHome
+		m.setupFields = nil
+		m.setupFocus = 0
+		m.setupErr = ""
+		m.setupBusy = false
+		m.setupCancel = nil
+		m.setupCmd = nil
+		m.setupSeq++
+		return m, nil
+	case "tab", "down":
+		move(1)
+		return m, nil
+	case "shift+tab", "up":
+		move(-1)
+		return m, nil
+	case "enter":
+		for i, f := range m.setupFields {
+			if errText := setupFieldError(f); errText != "" {
+				m.setupErr = errText
+				m.setupFocus = i
+				return m, nil
+			}
+		}
+		if m.backend == nil {
+			return m, nil
+		}
+		values := make(map[string]string, len(m.setupFields))
+		for _, f := range m.setupFields {
+			values[f.key] = f.value
+		}
+		m.setupSeq++
+		seq := m.setupSeq
+		ctx, cancel := context.WithCancel(context.Background())
+		m.setupCancel = cancel
+		m.setupBusy = true
+		m.setupErr = ""
+		b := m.backend
+		cmd := func() tea.Msg {
+			return setupSavedMsg{seq: seq, err: b.SaveSetup(ctx, values)}
+		}
+		m.setupCmd = cmd
+		return m, cmd
+	case "backspace", "delete", "del", "ctrl+h":
+		r := []rune(m.setupFields[m.setupFocus].value)
+		if len(r) > 0 {
+			m.setupFields[m.setupFocus].value = string(r[:len(r)-1])
+		}
+		m.setupErr = ""
+		return m, nil
+	default:
+		txt := msg.Text
+		if txt == "" {
+			if key == "space" {
+				txt = " "
+			} else if utf8.RuneCountInString(key) == 1 {
+				txt = key
+			}
+		}
+		if txt != "" {
+			m.setupFields[m.setupFocus].value += txt
+			m.setupErr = ""
+		}
+		return m, nil
+	}
+}
+
 func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
@@ -992,13 +1233,24 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.opCancel != nil {
 			m.opCancel()
 		}
+		if m.setupCancel != nil {
+			m.setupCancel()
+		}
 		return m, tea.Quit
 	}
 
+	if m.mode == modeSetup {
+		return m.updateSetupKey(msg)
+	}
+
 	if m.mode == modeHome {
+		m.homeNotice = ""
 		switch key {
 		case "q":
 			return m, tea.Quit
+		case "s":
+			m.statusMsg = ""
+			return m, m.openSetupCmd()
 		case "j", "down":
 			m.statusMsg = ""
 			if m.homeCursor < len(m.entries)-1 {
@@ -1012,6 +1264,10 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "enter":
 			if len(m.entries) == 0 || m.homeCursor < 0 || m.homeCursor >= len(m.entries) {
 				return m, nil
+			}
+			if m.homeSetupNeeded {
+				m.statusMsg = ""
+				return m, m.openSetupCmd()
 			}
 			entry := m.entries[m.homeCursor]
 			if entry.RootIndex < 0 || entry.RootIndex >= len(m.roots) {
@@ -1597,7 +1853,7 @@ func (m Model) homeEntryLine(idx int, e HomeEntry, titleCol int, w int) string {
 	if strings.TrimSpace(path) == "" {
 		path = "(no path set)"
 	}
-	disabled := e.RootIndex < 0
+	disabled := e.RootIndex < 0 || m.homeSetupNeeded
 	suffix := ""
 	if disabled {
 		suffix = " (unavailable)"
@@ -1682,6 +1938,32 @@ func (m Model) homeRender() string {
 	lines := m.homeHeaderLines(w)
 	welcome := fmt.Sprintf("Welcome back, %s. %s", m.homeUserName, m.lastSyncText())
 	lines = append(lines, truncateRunes(welcome, w))
+	if m.homeSetupNeeded {
+		plain := "▲ R2 not configured"
+		if len(m.homeMissing) > 0 {
+			plain += " — missing: " + strings.Join(m.homeMissing, ", ")
+		}
+		plain += " — press s to set up"
+		if runeLen(plain) > w {
+			lines = append(lines, truncateRunes(plain, w))
+		} else {
+			lines = append(lines, styleYellow.Render(plain))
+		}
+	} else if m.homeLoaded && !m.homeConn {
+		plain := "▲ R2 disconnected — press s to edit settings"
+		if runeLen(plain) > w {
+			lines = append(lines, truncateRunes(plain, w))
+		} else {
+			lines = append(lines, styleYellow.Render(plain))
+		}
+	}
+	if m.homeNotice != "" {
+		if runeLen(m.homeNotice) > w {
+			lines = append(lines, truncateRunes(m.homeNotice, w))
+		} else {
+			lines = append(lines, styleGreen.Render(m.homeNotice))
+		}
+	}
 	lines = append(lines, "")
 	titleCol := 0
 	for _, e := range m.entries {
@@ -1722,7 +2004,67 @@ func (m Model) homeRender() string {
 		lines = append(lines, truncateRunes(m.statusMsg, w))
 	}
 	lines = append(lines, m.separatorLine())
-	lines = append(lines, truncateRunes("j/k move  enter open  q quit", w))
+	footer := "j/k move  enter open  q quit"
+	if m.homeSetupNeeded {
+		footer = "j/k move  s/enter set up  q quit"
+	} else if m.homeLoaded && !m.homeConn {
+		footer = "j/k move  enter open  s settings  q quit"
+	}
+	lines = append(lines, truncateRunes(footer, w))
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) setupRender() string {
+	w := m.effectiveWidth()
+	lines := m.homeHeaderLines(w)
+	lines = append(lines, "")
+	lines = append(lines, styleBold.Render(truncateRunes("R2 Setup", w)))
+	lines = append(lines, truncateRunes("Enter your R2 settings. They are saved to .env.", w))
+	lines = append(lines, "")
+	if len(m.setupFields) == 0 {
+		lines = append(lines, truncateRunes("No setup fields available.", w))
+	}
+	for i, f := range m.setupFields {
+		marker := "  "
+		if i == m.setupFocus {
+			marker = "> "
+		}
+		label := f.label
+		if label == "" {
+			label = f.key
+		}
+		value := f.value
+		if f.masked {
+			value = strings.Repeat("•", runeLen(value))
+		}
+		if i == m.setupFocus {
+			value += "_"
+		}
+		hint := ""
+		if f.required {
+			hint = " (required)"
+		} else if f.masked {
+			hint = " (blank keeps existing)"
+		}
+		plain := marker + label + ": " + value + hint
+		if runeLen(plain) > w {
+			lines = append(lines, truncateRunes(plain, w))
+		} else if i == m.setupFocus {
+			lines = append(lines, styleMenuCursor.Render(plain))
+		} else {
+			lines = append(lines, plain)
+		}
+	}
+	if m.setupBusy {
+		lines = append(lines, "")
+		lines = append(lines, truncateRunes("Saving...", w))
+	}
+	if m.setupErr != "" {
+		lines = append(lines, "")
+		lines = append(lines, styleRed.Render(truncateRunes(m.setupErr, w)))
+	}
+	lines = append(lines, m.separatorLine())
+	lines = append(lines, truncateRunes("tab/up/down choose  enter save  esc cancel  ctrl+c quit", w))
 	return strings.Join(lines, "\n")
 }
 
@@ -1736,6 +2078,8 @@ func (m Model) render() string {
 		return m.progressRender()
 	case modeResult:
 		return m.resultRender()
+	case modeSetup:
+		return m.setupRender()
 	}
 	if m.help {
 		return m.helpRender()

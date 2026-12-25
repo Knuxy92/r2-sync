@@ -28,18 +28,29 @@ type backend struct {
 	homeDir     string
 	homeEntries []tuishell.HomeEntry
 	cfg         *config.Config
+	envPath     string
 }
 
 var _ tuishell.Backend = (*backend)(nil)
 
-func newBackend(syncer *syncengine.Syncer, roots []config.Root, homeEntries []tuishell.HomeEntry, homeDir string, cfg *config.Config) *backend {
+var errR2NotConfigured = errors.New("R2 not configured")
+
+func newBackend(syncer *syncengine.Syncer, roots []config.Root, homeEntries []tuishell.HomeEntry, homeDir string, cfg *config.Config, envPath string) *backend {
 	return &backend{
 		syncer:      syncer,
 		roots:       roots,
 		homeDir:     homeDir,
 		homeEntries: homeEntries,
 		cfg:         cfg,
+		envPath:     envPath,
 	}
+}
+
+func (b *backend) missingKeys() []string {
+	if b == nil || b.cfg == nil {
+		return append([]string(nil), setupKeys...)
+	}
+	return b.cfg.Missing()
 }
 
 // assembleRoots builds the ordered root list (builtins first, then enabled
@@ -160,6 +171,11 @@ func (b *backend) Home(ctx context.Context) (tuishell.HomeData, error) {
 		UserName: name,
 		Entries:  b.homeEntries,
 	}
+	if missing := b.missingKeys(); len(missing) > 0 {
+		data.SetupNeeded = true
+		data.Missing = missing
+		return data, nil
+	}
 	// Probe reality: no enabled roots (or no remote) means disconnected
 	// without touching the network. A failed probe is data for the Home
 	// screen, not a fatal error, and no probe error text ever reaches
@@ -197,7 +213,87 @@ func (b *backend) Home(ctx context.Context) (tuishell.HomeData, error) {
 	return data, nil
 }
 
+func (b *backend) Setup(ctx context.Context) (tuishell.SetupData, error) {
+	if err := ctx.Err(); err != nil {
+		return tuishell.SetupData{}, err
+	}
+	fields := make([]tuishell.SetupField, 0, len(setupKeys))
+	for _, key := range setupKeys {
+		field := tuishell.SetupField{Key: key, Required: true}
+		switch key {
+		case config.KeyAccessKeyID:
+			field.Label = "Access Key ID"
+			if b != nil && b.cfg != nil {
+				field.Value = b.cfg.AccessKeyID
+			}
+		case config.KeySecretAccessKey:
+			field.Label = "Secret Access Key"
+			field.Masked = true
+			field.Value = ""
+			field.Required = b == nil || b.cfg == nil || b.cfg.SecretAccessKey == ""
+		case config.KeyBucketName:
+			field.Label = "Bucket Name"
+			if b != nil && b.cfg != nil {
+				field.Value = b.cfg.BucketName
+			}
+		case config.KeyAccountID:
+			field.Label = "Account ID"
+			if b != nil && b.cfg != nil {
+				field.Value = b.cfg.AccountID
+			}
+		}
+		fields = append(fields, field)
+	}
+	return tuishell.SetupData{Fields: fields, Missing: b.missingKeys()}, nil
+}
+
+func (b *backend) SaveSetup(ctx context.Context, values map[string]string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	merged := make(map[string]string, len(setupKeys))
+	if b.cfg != nil {
+		merged[config.KeyAccessKeyID] = b.cfg.AccessKeyID
+		merged[config.KeySecretAccessKey] = b.cfg.SecretAccessKey
+		merged[config.KeyBucketName] = b.cfg.BucketName
+		merged[config.KeyAccountID] = b.cfg.AccountID
+	}
+	for _, key := range setupKeys {
+		if v, ok := values[key]; ok {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				merged[key] = trimmed
+			}
+		}
+	}
+	for _, key := range setupKeys {
+		if msg := config.ValidateValue(key, merged[key]); msg != "" {
+			return fmt.Errorf("%s: %s", key, msg)
+		}
+	}
+	if err := config.WriteEnvFile(b.envPath, merged); err != nil {
+		return b.errOut(err)
+	}
+	newCfg, err := config.Load(b.envPath)
+	if err != nil {
+		return b.errOut(err)
+	}
+	r2, err := remote.NewR2(newCfg)
+	if err != nil {
+		return b.errOut(err)
+	}
+	b.cfg = newCfg
+	if b.syncer == nil {
+		b.syncer = syncengine.NewSyncer(r2)
+	} else {
+		b.syncer.Remote = r2
+	}
+	return nil
+}
+
 func (b *backend) Plan(ctx context.Context, rootIndex int) ([]tuishell.EntryDTO, error) {
+	if len(b.missingKeys()) > 0 {
+		return nil, errR2NotConfigured
+	}
 	plan, err := b.diffFresh(ctx, rootIndex)
 	if err != nil {
 		return nil, err
@@ -268,6 +364,9 @@ func subsetPlan(plan syncengine.Plan, paths []string) syncengine.Plan {
 }
 
 func (b *backend) Push(ctx context.Context, rootIndex int, paths []string, onProgress func(tuishell.ProgressDTO)) (tuishell.OpResult, error) {
+	if len(b.missingKeys()) > 0 {
+		return tuishell.OpResult{}, errR2NotConfigured
+	}
 	plan, err := b.diffFresh(ctx, rootIndex)
 	if err != nil {
 		return tuishell.OpResult{}, err
@@ -288,6 +387,9 @@ func (b *backend) Push(ctx context.Context, rootIndex int, paths []string, onPro
 
 // Pull may filter the plan: it writes no manifest, so dropping unselected entries here is safe (unlike Push).
 func (b *backend) Pull(ctx context.Context, rootIndex int, paths []string, onProgress func(tuishell.ProgressDTO)) (tuishell.OpResult, error) {
+	if len(b.missingKeys()) > 0 {
+		return tuishell.OpResult{}, errR2NotConfigured
+	}
 	plan, err := b.diffFresh(ctx, rootIndex)
 	if err != nil {
 		return tuishell.OpResult{}, err

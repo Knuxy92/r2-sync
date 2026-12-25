@@ -33,10 +33,29 @@ type HomeEntry struct {
 
 // HomeData is everything the Home screen needs.
 type HomeData struct {
-	Connected bool
-	UserName  string
-	LastSync  time.Time
-	Entries   []HomeEntry
+	Connected   bool
+	UserName    string
+	LastSync    time.Time
+	Entries     []HomeEntry
+	SetupNeeded bool
+	Missing     []string
+}
+
+// SetupField is one field of the first-run R2 setup form. Masked fields
+// (the secret) are never prefilled with a value.
+type SetupField struct {
+	Key      string
+	Label    string
+	Masked   bool
+	Value    string
+	Required bool
+}
+
+// SetupData is everything the setup form needs: the fields in canonical
+// order plus the canonical names of keys still missing.
+type SetupData struct {
+	Fields  []SetupField
+	Missing []string
 }
 
 // ProgressDTO reports one finished file during push/pull. Done and Failed
@@ -65,6 +84,8 @@ type Backend interface {
 	Plan(ctx context.Context, rootIndex int) ([]EntryDTO, error)
 	Push(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error)
 	Pull(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error)
+	Setup(ctx context.Context) (SetupData, error)
+	SaveSetup(ctx context.Context, values map[string]string) error
 }
 
 // MockBackend serves the original mock dataset through the Backend seam
@@ -90,6 +111,27 @@ func (MockBackend) Home(ctx context.Context) (HomeData, error) {
 			{Title: "SecretBox", DisplayPath: "(no path set)", RootIndex: -1, DisabledReason: "PathTarget not set — cannot open"},
 		},
 	}, nil
+}
+
+func (MockBackend) Setup(ctx context.Context) (SetupData, error) {
+	if err := ctx.Err(); err != nil {
+		return SetupData{}, err
+	}
+	return SetupData{
+		Fields: []SetupField{
+			{Key: "R2_ACCESS_KEY_ID", Label: "Access Key ID", Required: true},
+			{Key: "R2_SECRET_ACCESS_KEY", Label: "Secret Access Key", Masked: true, Required: true},
+			{Key: "R2_BUCKET_NAME", Label: "Bucket Name", Required: true},
+			{Key: "ACCOUNT_ID", Label: "Account ID", Required: true},
+		},
+	}, nil
+}
+
+func (MockBackend) SaveSetup(ctx context.Context, values map[string]string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return nil
 }
 
 func mockTopsFor(rootIndex int) ([]*node, error) {
