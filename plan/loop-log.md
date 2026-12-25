@@ -418,6 +418,15 @@ Next: Phase 1 dispatch — 19a (remote seams) + 19c (share policy ใน config.
 - 19c internal/customcfg: File.Share + ResolveShare (8 กฎ default exclude=true ทุกกฎ, envFiles/secretKeys ล็อก true ตายตัวแก้ใน yaml ไม่ได้, unknown rule error ชื่อแรกแบบ deterministic), พฤติกรรม Custom เดิมไม่เปลี่ยน
 - Main รันซ้ำ: gofmt/vet/test ทุก package ผ่าน (remote 14/14, customcfg 17/17)
 Next: Phase 2 Round 19b — internal/share (เดินไฟล์ตาม policy, folder เป็น zip object เดียว, single file ตรง ๆ, random id + prefix, progress events) ยังไม่แตะ R2 จริง
+### Phase 2 ผล 19b share module (main-verified แบบมีเงื่อนไข — ติด nit เดียว)
+- internal/share ใหม่: Service.Share ตามสเปกล็อกทุกข้อ (validate expiry<=7d + ต้องเป็น Presigner, walker ไม่ตาม symlink, hard-lock .env*/.pem/.key ในตัว share เองแม้ policy ปิด, folder zip object เดียวลง temp แล้ว Put, progress ต่อไฟล์, cancel ไม่ Put) — main รันซ้ำ gofmt/vet/test ทุก package ผ่าน (share 10 เทสต์หลัก/19 subtest)
+- Nit ที่ FOUND รายงานและ main ยืนยันจากโค้ดจริง: isVCS ใช้ HasPrefix ".git"/".svn"/".hg" ทำให้ .github/ และ .gitignore ถูกตัดไปด้วยเมื่อ vcs เปิด — ไม่ตรงเจตนา (ตัดเฉพาะโฟลเดอร์ VCS ตัวจริง)
+Next: Round 19b-fix — isVCS เหลือ exact name {.git,.svn,.hg} + เทสต์ .github/.gitignore ผ่านได้ .git ถูกตัด แล้ว main ค่อย commit feat(share)
+### Phase 2 ผล 19b+fix (main-verified PASS) — Share Service Step 11
+- internal/share: Service.Share ตามสเปกล็อก (validate expiry<=7d + ต้องเป็น Presigner, walker ตาม policy + hard-lock .env*/.pem/.key ในตัว share เอง, folder zip เป็น object เดียวลง temp แล้ว Put, single file ตรง ๆ, progress รายไฟล์, cancel ไม่ Put, random id ใต้ Share/)
+- 19b-fix: isVCS เหลือ exact name {.git,.svn,.hg} — .github/ และ .gitignore แชร์ได้ ส่วน .git/ ยังถูก prune (เทสต์ใหม่พิสูจน์, main รันซ้ำ gofmt/vet/test ผ่าน)
+- UNVERIFIED: presign/delete บน R2 จริง (Fake ล้วน), symlink walker บน Windows จริง (เครื่องสร้าง symlink ไม่ได้ เคสเดียวกับ localtree)
+Next: Phase 3 Round 20 — tuishell รับ drop path จาก PasteMsg + หน้ายืนยันเลือกอายุ (1h 3h 5h 1d 3d 7d, default 1d) + progress/result/revoke ผ่าน Backend.Share/DeleteShare
 
 
 
