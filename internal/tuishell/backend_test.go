@@ -2,6 +2,7 @@ package tuishell
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +31,20 @@ type fakeBackend struct {
 	saveBlock   bool
 	saveStarted chan struct{}
 	saveOnce    sync.Once
+
+	shareCalls      int
+	lastSharePath   string
+	lastShareExpiry time.Duration
+	shareProgress   []ShareProgressDTO
+	shareBlock      bool
+	shareStarted    chan struct{}
+	shareOnce       sync.Once
+	shareErr        error
+	shareResult     ShareResultDTO
+	shareCtx        context.Context
+	deleteCalls     int
+	lastDeleteKey   string
+	deleteErr       error
 }
 
 func newFakeBackend() *fakeBackend {
@@ -41,8 +56,9 @@ func newFakeBackend() *fakeBackend {
 				{Title: "Skills", DisplayPath: "~/.agents/skills", RootIndex: 0},
 			},
 		},
-		started:     make(chan struct{}),
-		saveStarted: make(chan struct{}),
+		started:      make(chan struct{}),
+		saveStarted:  make(chan struct{}),
+		shareStarted: make(chan struct{}),
 	}
 }
 
@@ -183,6 +199,88 @@ func (f *fakeBackend) SaveSetup(ctx context.Context, values map[string]string) e
 	f.home.Connected = true
 	f.mu.Unlock()
 	return nil
+}
+
+func (f *fakeBackend) Share(ctx context.Context, path string, expiry time.Duration, onProgress func(ShareProgressDTO)) (ShareResultDTO, error) {
+	f.mu.Lock()
+	f.shareCalls++
+	f.lastSharePath = path
+	f.lastShareExpiry = expiry
+	f.shareCtx = ctx
+	block := f.shareBlock
+	progress := append([]ShareProgressDTO(nil), f.shareProgress...)
+	shareErr := f.shareErr
+	result := f.shareResult
+	f.mu.Unlock()
+	if block {
+		f.shareOnce.Do(func() { close(f.shareStarted) })
+		<-ctx.Done()
+		return ShareResultDTO{}, ctx.Err()
+	}
+	for _, d := range progress {
+		if err := ctx.Err(); err != nil {
+			return ShareResultDTO{}, err
+		}
+		if onProgress != nil {
+			onProgress(d)
+		}
+	}
+	if shareErr != nil {
+		return ShareResultDTO{}, shareErr
+	}
+	if result.URL != "" || result.Key != "" {
+		return result, nil
+	}
+	return ShareResultDTO{
+		URL:       "https://example.invalid/share/test",
+		Key:       "Share/test/" + filepath.Base(path),
+		ExpiresAt: time.Now().Add(expiry),
+		Files:     2,
+		Bytes:     2048,
+		Skipped:   []string{},
+	}, nil
+}
+
+func (f *fakeBackend) shareCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.shareCalls
+}
+
+func (f *fakeBackend) lastShare() (string, time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastSharePath, f.lastShareExpiry
+}
+
+func (f *fakeBackend) sawShareCancel() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.shareCtx != nil && f.shareCtx.Err() != nil
+}
+
+func (f *fakeBackend) DeleteShare(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.deleteCalls++
+	f.lastDeleteKey = key
+	err := f.deleteErr
+	f.mu.Unlock()
+	return err
+}
+
+func (f *fakeBackend) deleteCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deleteCalls
+}
+
+func (f *fakeBackend) lastDelete() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastDeleteKey
 }
 
 func newFakeHomeModel(t *testing.T, f *fakeBackend) Model {

@@ -169,8 +169,10 @@ func TestSetupPasteIgnoredWhileBusy(t *testing.T) {
 }
 
 func TestPasteIgnoredInHomeAndListWithoutSearch(t *testing.T) {
+	// Control-only paste carries no path and stays ignored; plain text
+	// now opens share confirm instead (see share_test.go).
 	home := newHomeModel(t)
-	updated, cmd := pasteForTest(t, home, "q")
+	updated, cmd := pasteForTest(t, home, "\x00\x07\x1b[31m")
 	if cmd != nil {
 		t.Fatal("paste in home returned a Cmd (quit?), want nil")
 	}
@@ -178,7 +180,7 @@ func TestPasteIgnoredInHomeAndListWithoutSearch(t *testing.T) {
 		t.Fatalf("mode after home paste = %v, want home", updated.mode)
 	}
 	list := newListModel(t)
-	updated, cmd = pasteForTest(t, list, "hallmark")
+	updated, cmd = pasteForTest(t, list, "\r\n\x00")
 	if cmd != nil {
 		t.Fatal("paste in list returned a Cmd, want nil")
 	}

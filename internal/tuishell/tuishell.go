@@ -9,7 +9,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -108,7 +110,33 @@ const (
 	modeProgress
 	modeResult
 	modeSetup
+	modeShareConfirm
+	modeShareProgress
+	modeShareResult
 )
+
+// Aliases matching the share screen names in the plan.
+const (
+	shareConfirmMode  = modeShareConfirm
+	shareProgressMode = modeShareProgress
+	shareResultMode   = modeShareResult
+)
+
+type shareExpiryOption struct {
+	label string
+	dur   time.Duration
+}
+
+var shareExpiryLadder = []shareExpiryOption{
+	{"1h", time.Hour},
+	{"3h", 3 * time.Hour},
+	{"5h", 5 * time.Hour},
+	{"1d", 24 * time.Hour},
+	{"3d", 72 * time.Hour},
+	{"7d", 7 * 24 * time.Hour},
+}
+
+const shareDefaultExpiryIdx = 3 // "1d"
 
 // builtinRootCount is how many roots tab/shift+tab cycle between
 // (skills/config). Roots after that (e.g. the Projects mock) are
@@ -185,6 +213,23 @@ type setupLoadedMsg struct {
 }
 
 type setupSavedMsg struct {
+	seq int
+	err error
+}
+
+type shareProgressMsg struct {
+	seq int
+	dto ShareProgressDTO
+}
+
+type shareDoneMsg struct {
+	seq       int
+	result    ShareResultDTO
+	err       error
+	cancelled bool
+}
+
+type shareDeleteDoneMsg struct {
 	seq int
 	err error
 }
@@ -266,6 +311,24 @@ type Model struct {
 	setupSeq    int
 	setupCancel context.CancelFunc
 	setupCmd    tea.Cmd
+
+	sharePath       string
+	shareReturnMode screenMode
+	shareExtraCount int
+	shareExpiryIdx  int
+	shareBusy       bool
+	shareDone       int
+	shareTotal      int
+	shareRelPath    string
+	shareResult     ShareResultDTO
+	shareErr        string
+	shareRevoked    bool
+	shareCancel     context.CancelFunc
+	shareSeq        int
+	shareCh         chan ShareProgressDTO
+	shareOpCmd      tea.Cmd
+	shareReaderCmd  tea.Cmd
+	shareDeleteCmd  tea.Cmd
 }
 
 var _ tea.Model = Model{}
@@ -370,6 +433,19 @@ func makeReaderCmd(ch chan ProgressDTO, seq int) tea.Cmd {
 			return nil
 		}
 		return progressMsg{seq: seq, dto: dto}
+	}
+}
+
+func makeShareReaderCmd(ch chan ShareProgressDTO, seq int) tea.Cmd {
+	if ch == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		dto, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return shareProgressMsg{seq: seq, dto: dto}
 	}
 }
 
@@ -980,6 +1056,73 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.statusMsg = fmt.Sprintf("push done: uploaded %d, failed %d", msg.result.Uploaded, msg.result.Failed)
 		}
 		return m, m.forcePlanCmd(msg.rootIdx)
+	case shareProgressMsg:
+		if m.mode != modeShareProgress || msg.seq != m.shareSeq {
+			return m, nil
+		}
+		d := msg.dto
+		if d.Total > 0 {
+			m.shareTotal = d.Total
+		}
+		m.shareDone = d.Done
+		if d.RelPath != "" {
+			m.shareRelPath = d.RelPath
+		}
+		if m.shareCh != nil {
+			rc := makeShareReaderCmd(m.shareCh, msg.seq)
+			m.shareReaderCmd = rc
+			return m, rc
+		}
+		return m, nil
+	case shareDoneMsg:
+		if msg.seq != m.shareSeq {
+			return m, nil
+		}
+		m.shareCancel = nil
+		m.shareCh = nil
+		m.shareOpCmd = nil
+		m.shareReaderCmd = nil
+		m.shareBusy = false
+		if msg.cancelled || (msg.err != nil && (errors.Is(msg.err, context.Canceled) || errors.Is(msg.err, context.DeadlineExceeded))) {
+			m.mode = modeShareConfirm
+			m.shareErr = "Share cancelled"
+			m.shareResult = ShareResultDTO{}
+			m.shareRevoked = false
+			m.shareDone = 0
+			m.shareTotal = 0
+			m.shareRelPath = ""
+			return m, nil
+		}
+		if msg.err != nil {
+			m.mode = modeShareResult
+			m.shareErr = msg.err.Error()
+			m.shareResult = ShareResultDTO{}
+			m.shareRevoked = false
+			return m, nil
+		}
+		m.mode = modeShareResult
+		m.shareResult = msg.result
+		m.shareErr = ""
+		m.shareRevoked = false
+		return m, nil
+	case shareDeleteDoneMsg:
+		if msg.seq != m.shareSeq {
+			return m, nil
+		}
+		m.shareBusy = false
+		m.shareCancel = nil
+		m.shareDeleteCmd = nil
+		if msg.err != nil {
+			if errors.Is(msg.err, context.Canceled) || errors.Is(msg.err, context.DeadlineExceeded) {
+				m.shareErr = "Revoke cancelled"
+			} else {
+				m.shareErr = msg.err.Error()
+			}
+			return m, nil
+		}
+		m.shareRevoked = true
+		m.shareErr = ""
+		return m, nil
 	case tickMsg:
 		if m.mode != modeProgress {
 			return m, nil
@@ -1053,6 +1196,64 @@ func (m *Model) startOpCmd() tea.Cmd {
 	reader := makeReaderCmd(ch, seq)
 	m.opCmd = opCmd
 	m.readerCmd = reader
+	return tea.Batch(reader, opCmd)
+}
+
+// startShareCmd wires a share the same way startOpCmd wires push/pull:
+// one Cmd runs Backend.Share and forwards progress onto a channel, a
+// second Cmd reads one event at a time back through Update.
+func (m *Model) startShareCmd() tea.Cmd {
+	if m.backend == nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan ShareProgressDTO, 1024)
+	m.shareSeq++
+	seq := m.shareSeq
+	m.shareCancel = cancel
+	m.shareCh = ch
+	path := m.sharePath
+	expiry := shareExpiryLadder[m.shareExpiryIdx].dur
+	b := m.backend
+	// The op Cmd must not run the backend (or close ch) more than once
+	// even if it is reissued: sync.Once runs the work on the first call
+	// and every later call returns the same done message. cb is guarded
+	// by done+mu so it can never send on ch after ch is closed (a send
+	// on a closed channel panics even inside a select).
+	done := make(chan struct{})
+	var mu sync.Mutex
+	closed := false
+	var once sync.Once
+	var doneMsg tea.Msg
+	opCmd := func() tea.Msg {
+		once.Do(func() {
+			defer cancel()
+			cb := func(d ShareProgressDTO) {
+				mu.Lock()
+				defer mu.Unlock()
+				if closed {
+					return
+				}
+				select {
+				case ch <- d:
+				case <-ctx.Done():
+				case <-done:
+				}
+			}
+			res, err := b.Share(ctx, path, expiry, cb)
+			cancelled := ctx.Err() != nil
+			close(done)
+			mu.Lock()
+			closed = true
+			mu.Unlock()
+			close(ch)
+			doneMsg = shareDoneMsg{seq: seq, result: res, err: err, cancelled: cancelled}
+		})
+		return doneMsg
+	}
+	reader := makeShareReaderCmd(ch, seq)
+	m.shareOpCmd = opCmd
+	m.shareReaderCmd = reader
 	return tea.Batch(reader, opCmd)
 }
 
@@ -1149,15 +1350,40 @@ func sanitizePaste(s string) string {
 	return b.String()
 }
 
-// updatePaste inserts bracketed-paste text into the focused setup field
-// or, while searching in the list, appends it to the search query. Every
-// other mode ignores the paste. Paste never moves focus or submits.
-func (m Model) updatePaste(content string) (tea.Model, tea.Cmd) {
-	text := sanitizePaste(content)
-	if text == "" {
-		return m, nil
+// parseDroppedPaths interprets raw paste content as dropped paths: one
+// path per line, surrounding matched quotes stripped, then the same
+// sanitizePaste pass used for setup/search text. Empty lines drop out.
+func parseDroppedPaths(content string) []string {
+	var out []string
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		line = strings.TrimSpace(line)
+		if len(line) >= 2 {
+			q := line[0]
+			if (q == '\'' || q == '"') && line[len(line)-1] == q {
+				line = line[1 : len(line)-1]
+			}
+		}
+		line = sanitizePaste(line)
+		if line == "" {
+			continue
+		}
+		out = append(out, line)
 	}
+	return out
+}
+
+// updatePaste inserts bracketed-paste text into the focused setup field
+// or, while searching in the list, appends it to the search query. On
+// Home or in the plain list it instead treats the paste as dropped
+// file paths and opens the share confirm screen. Every other mode
+// ignores the paste. Paste never moves focus or submits.
+func (m Model) updatePaste(content string) (tea.Model, tea.Cmd) {
 	if m.mode == modeSetup {
+		text := sanitizePaste(content)
+		if text == "" {
+			return m, nil
+		}
 		if m.setupBusy || len(m.setupFields) == 0 {
 			return m, nil
 		}
@@ -1169,12 +1395,36 @@ func (m Model) updatePaste(content string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if m.mode == modeList && m.searching {
+		text := sanitizePaste(content)
+		if text == "" {
+			return m, nil
+		}
 		root := m.root()
 		if root == nil {
 			return m, nil
 		}
 		root.state.search += text
 		m.adjustWindow()
+		return m, nil
+	}
+	if m.mode == modeHome || m.mode == modeList {
+		paths := parseDroppedPaths(content)
+		if len(paths) == 0 {
+			return m, nil
+		}
+		m.sharePath = paths[0]
+		m.shareReturnMode = m.mode
+		m.shareExtraCount = len(paths) - 1
+		m.shareExpiryIdx = shareDefaultExpiryIdx
+		m.shareBusy = false
+		m.shareDone = 0
+		m.shareTotal = 0
+		m.shareRelPath = ""
+		m.shareResult = ShareResultDTO{}
+		m.shareErr = ""
+		m.shareRevoked = false
+		m.help = false
+		m.mode = modeShareConfirm
 		return m, nil
 	}
 	return m, nil
@@ -1278,6 +1528,104 @@ func (m Model) updateSetupKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 }
 
+func (m Model) updateShareKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	n := len(shareExpiryLadder)
+	switch m.mode {
+	case modeShareConfirm:
+		switch key {
+		case "tab", "down", "right":
+			if n > 0 {
+				m.shareExpiryIdx = (m.shareExpiryIdx + 1) % n
+			}
+			m.shareErr = ""
+			return m, nil
+		case "shift+tab", "up", "left":
+			if n > 0 {
+				m.shareExpiryIdx = (m.shareExpiryIdx - 1 + n) % n
+			}
+			m.shareErr = ""
+			return m, nil
+		case "1", "2", "3", "4", "5", "6":
+			m.shareExpiryIdx = int(key[0] - '1')
+			m.shareErr = ""
+			return m, nil
+		case "enter":
+			if m.backend == nil || n == 0 {
+				return m, nil
+			}
+			if m.shareExpiryIdx < 0 || m.shareExpiryIdx >= n {
+				m.shareExpiryIdx = shareDefaultExpiryIdx
+			}
+			m.shareBusy = true
+			m.shareErr = ""
+			m.shareDone = 0
+			m.shareTotal = 0
+			m.shareRelPath = ""
+			m.shareResult = ShareResultDTO{}
+			m.shareRevoked = false
+			m.mode = modeShareProgress
+			return m, m.startShareCmd()
+		case "esc":
+			m.shareSeq++
+			m.shareCancel = nil
+			m.shareCh = nil
+			m.shareOpCmd = nil
+			m.shareReaderCmd = nil
+			m.shareBusy = false
+			m.shareErr = ""
+			m.mode = m.shareReturnMode
+			if m.mode != modeHome && m.mode != modeList {
+				m.mode = modeHome
+			}
+			return m, nil
+		}
+		return m, nil
+	case modeShareProgress:
+		if key == "esc" && m.shareCancel != nil {
+			m.shareCancel()
+		}
+		return m, nil
+	case modeShareResult:
+		switch key {
+		case "esc":
+			if m.shareBusy {
+				if m.shareCancel != nil {
+					m.shareCancel()
+				}
+				m.shareSeq++
+			}
+			m.shareBusy = false
+			m.shareCancel = nil
+			m.shareDeleteCmd = nil
+			m.mode = m.shareReturnMode
+			if m.mode != modeHome && m.mode != modeList {
+				m.mode = modeHome
+			}
+			return m, nil
+		case "d":
+			if m.shareBusy || m.shareRevoked || m.shareResult.URL == "" || m.shareResult.Key == "" || m.backend == nil {
+				return m, nil
+			}
+			m.shareSeq++
+			seq := m.shareSeq
+			ctx, cancel := context.WithCancel(context.Background())
+			m.shareCancel = cancel
+			m.shareBusy = true
+			m.shareErr = ""
+			sharedKey := m.shareResult.Key
+			b := m.backend
+			cmd := func() tea.Msg {
+				return shareDeleteDoneMsg{seq: seq, err: b.DeleteShare(ctx, sharedKey)}
+			}
+			m.shareDeleteCmd = cmd
+			return m, cmd
+		}
+		return m, nil
+	}
+	return m, nil
+}
+
 func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
@@ -1326,11 +1674,18 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.setupCancel != nil {
 			m.setupCancel()
 		}
+		if m.shareCancel != nil {
+			m.shareCancel()
+		}
 		return m, tea.Quit
 	}
 
 	if m.mode == modeSetup {
 		return m.updateSetupKey(msg)
+	}
+
+	if m.mode == modeShareConfirm || m.mode == modeShareProgress || m.mode == modeShareResult {
+		return m.updateShareKey(msg)
 	}
 
 	if m.mode == modeHome {
@@ -2162,6 +2517,138 @@ func (m Model) setupRender() string {
 	return strings.Join(lines, "\n")
 }
 
+func (m Model) shareExpiryLabel() string {
+	if m.shareExpiryIdx < 0 || m.shareExpiryIdx >= len(shareExpiryLadder) {
+		return shareExpiryLadder[shareDefaultExpiryIdx].label
+	}
+	return shareExpiryLadder[m.shareExpiryIdx].label
+}
+
+func (m Model) shareConfirmRender() string {
+	w := m.effectiveWidth()
+	lines := []string{
+		styleBold.Render("storage-cf"),
+		"",
+		styleBold.Render("Share file"),
+		truncateRunes("  "+m.sharePath, w),
+	}
+	if m.shareExtraCount > 0 {
+		lines = append(lines, truncateRunes(fmt.Sprintf("  (+%d more path(s) ignored — only the first will be shared)", m.shareExtraCount), w))
+	}
+	var segs []string
+	segs = append(segs, "  Expires:")
+	for i, opt := range shareExpiryLadder {
+		if i == m.shareExpiryIdx {
+			segs = append(segs, styleMenuCursor.Render(">"+opt.label))
+		} else {
+			segs = append(segs, styleGray.Render(opt.label))
+		}
+	}
+	lines = append(lines, truncateRunes(strings.Join(segs, " "), w))
+	lines = append(lines, truncateRunes("Files excluded by your share policy will be skipped and listed afterwards.", w))
+	if m.shareErr != "" {
+		lines = append(lines, styleRed.Render(truncateRunes(m.shareErr, w)))
+	}
+	lines = append(lines, m.separatorLine())
+	lines = append(lines, truncateRunes("tab/↑↓ choose  1-6 jump  enter share  esc cancel", w))
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) shareProgressRender() string {
+	w := m.effectiveWidth()
+	base := filepath.Base(m.sharePath)
+	if base == "" || base == "." || base == "/" {
+		base = m.sharePath
+	}
+	filled := 0
+	if m.shareTotal > 0 {
+		filled = m.shareDone * 16 / m.shareTotal
+	}
+	if filled > 16 {
+		filled = 16
+	}
+	if filled < 0 {
+		filled = 0
+	}
+	bar := strings.Repeat("#", filled) + strings.Repeat("-", 16-filled)
+	lines := []string{
+		styleBold.Render("storage-cf"),
+		"",
+		styleBold.Render(truncateRunes("Sharing "+base, w)),
+		truncateRunes(fmt.Sprintf("  [%s]  %d/%d", bar, m.shareDone, m.shareTotal), w),
+	}
+	if m.shareRelPath != "" {
+		lines = append(lines, truncateRunes("  "+m.shareRelPath, w))
+	}
+	lines = append(lines, m.separatorLine())
+	lines = append(lines, truncateRunes("esc cancel", w))
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) shareResultRender() string {
+	w := m.effectiveWidth()
+	lines := []string{
+		styleBold.Render("storage-cf"),
+		"",
+	}
+	if m.shareErr != "" && m.shareResult.URL == "" {
+		lines = append(lines, styleBold.Render("Share failed"))
+		lines = append(lines, styleRed.Render(truncateRunes(m.shareErr, w)))
+		lines = append(lines, m.separatorLine())
+		lines = append(lines, truncateRunes("esc back", w))
+		return strings.Join(lines, "\n")
+	}
+	lines = append(lines, styleBold.Render("Link ready"))
+	urlText := m.shareResult.URL
+	if m.shareRevoked {
+		urlText += " (revoked)"
+		urlText = truncateRunes(urlText, w)
+		lines = append(lines, styleGray.Render(urlText))
+	} else {
+		lines = append(lines, truncateRunes(urlText, w))
+	}
+	lines = append(lines, truncateRunes(fmt.Sprintf("Expires: %s (%s)", m.shareResult.ExpiresAt.Format(time.RFC3339), m.shareExpiryLabel()), w))
+	if m.shareResult.Key != "" {
+		lines = append(lines, styleGray.Render(truncateRunes("Key: "+m.shareResult.Key, w)))
+	}
+	lines = append(lines, truncateRunes(fmt.Sprintf("Files: %d  Size: %s", m.shareResult.Files, formatSize(m.shareResult.Bytes)), w))
+	if len(m.shareResult.Skipped) > 0 {
+		lines = append(lines, "Skipped by share policy:")
+		shown := m.shareResult.Skipped
+		if len(shown) > 8 {
+			lines = append(lines, func() []string {
+				out := make([]string, 0, 9)
+				for _, s := range shown[:8] {
+					out = append(out, truncateRunes("  "+s, w))
+				}
+				out = append(out, truncateRunes(fmt.Sprintf("… and %d more", len(shown)-8), w))
+				return out
+			}()...)
+		} else {
+			for _, s := range shown {
+				lines = append(lines, truncateRunes("  "+s, w))
+			}
+		}
+	}
+	if runeLen("Anyone with this link can download this file until it expires.") > w {
+		lines = append(lines, truncateRunes("Anyone with this link can download this file until it expires.", w))
+	} else {
+		lines = append(lines, styleYellow.Render("Anyone with this link can download this file until it expires."))
+	}
+	if m.shareRevoked {
+		lines = append(lines, styleGreen.Render(truncateRunes("Link revoked — the uploaded object was deleted.", w)))
+	}
+	if m.shareBusy {
+		lines = append(lines, truncateRunes("Revoking...", w))
+	}
+	if m.shareErr != "" {
+		lines = append(lines, styleRed.Render(truncateRunes(m.shareErr, w)))
+	}
+	lines = append(lines, m.separatorLine())
+	lines = append(lines, truncateRunes("d revoke link  esc back", w))
+	return strings.Join(lines, "\n")
+}
+
 func (m Model) render() string {
 	switch m.mode {
 	case modeHome:
@@ -2174,6 +2661,12 @@ func (m Model) render() string {
 		return m.resultRender()
 	case modeSetup:
 		return m.setupRender()
+	case modeShareConfirm:
+		return m.shareConfirmRender()
+	case modeShareProgress:
+		return m.shareProgressRender()
+	case modeShareResult:
+		return m.shareResultRender()
 	}
 	if m.help {
 		return m.helpRender()

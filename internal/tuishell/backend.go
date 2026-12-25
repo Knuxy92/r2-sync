@@ -3,6 +3,7 @@ package tuishell
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -77,6 +78,25 @@ type OpResult struct {
 	FailedPaths []string
 }
 
+// ShareResultDTO describes one completed share: the expiring link, the
+// uploaded object key, and what was skipped by the share policy.
+type ShareResultDTO struct {
+	URL       string
+	Key       string
+	ExpiresAt time.Time
+	Files     int
+	Bytes     int64
+	Skipped   []string
+}
+
+// ShareProgressDTO reports one finished file while sharing a folder
+// (or the single file when sharing a file).
+type ShareProgressDTO struct {
+	RelPath string
+	Done    int
+	Total   int
+}
+
 // Backend is the data seam between the shell and the sync engine. The
 // shell never imports engine/config/remote packages.
 type Backend interface {
@@ -86,6 +106,8 @@ type Backend interface {
 	Pull(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error)
 	Setup(ctx context.Context) (SetupData, error)
 	SaveSetup(ctx context.Context, values map[string]string) error
+	Share(ctx context.Context, path string, expiry time.Duration, onProgress func(ShareProgressDTO)) (ShareResultDTO, error)
+	DeleteShare(ctx context.Context, key string) error
 }
 
 // MockBackend serves the original mock dataset through the Backend seam
@@ -221,4 +243,29 @@ func (b MockBackend) runMockOp(ctx context.Context, rootIndex int, paths []strin
 		}
 	}
 	return res, nil
+}
+
+func (MockBackend) Share(ctx context.Context, path string, expiry time.Duration, onProgress func(ShareProgressDTO)) (ShareResultDTO, error) {
+	if err := ctx.Err(); err != nil {
+		return ShareResultDTO{}, err
+	}
+	base := filepath.Base(path)
+	if onProgress != nil {
+		onProgress(ShareProgressDTO{RelPath: base, Done: 1, Total: 1})
+	}
+	return ShareResultDTO{
+		URL:       "https://example.invalid/share/mock",
+		Key:       "Share/mock/" + base,
+		ExpiresAt: time.Now().Add(expiry),
+		Files:     1,
+		Bytes:     4096,
+		Skipped:   []string{},
+	}, nil
+}
+
+func (MockBackend) DeleteShare(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return nil
 }
