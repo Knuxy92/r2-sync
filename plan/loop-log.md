@@ -475,6 +475,18 @@ Next: Round 23 dispatch — subagent เช็ค API hyperlink/clipboard จร
 - Main รันซ้ำ gofmt/vet/test ทุก package ผ่าน + เรนเดอร์จริงจาก View.Content ที่ width 80/24: Home มีป้ายใหม่, Result มี OSC8 target URL เต็มแต่ข้อความเห็นสั้น, จอแคบไม่ล้น
 - UNVERIFIED: Ctrl+Click เปิดลิงก์และ OSC52 copy บน terminal จริงของผู้ใช้ (การรองรับ OSC8/OSC52 ต่างกันแต่ละตัว), Linux runtime
 Next: ผู้ใช้ลอง Ctrl+Click ที่ชื่อไฟล์และกด c บน terminal จริง; งานค้างเดิม Push Config จริงครั้งแรกต้องตรวจ secret ใน opencode เองก่อน + approve แยก
+### Round 24 — Click-to-copy บนหน้า Result (ผู้ใช้เคาะแบบเฉพาะหน้า Result)
+คำถามผู้ใช้: คลิกที่ลิงก์หวัง copy ไม่ได้ ได้แค่ Ctrl+Click เปิด และขอให้กดแล้วข้อความเปลี่ยนแนว "Opening Link / Copy Link, Link In your Clipboard" (ให้ main คิดถ้อยคำเอง) พร้อมถามก่อนว่าทำได้ไหมหรือต้อง keyboard อย่างเดียว
+- Main ตอบ: ทำได้ด้วย mouse mode (terminal ส่งพิกัดคลิกให้แอป แอป hit-test เองว่าคลิกโดนบรรทัด Link ไหมแล้ว copy ให้ผ่าน tea.SetClipboard) ข้อแลกเปลี่ยนคือหน้าที่เปิด mouse mode จะลากเมาส์เลือกข้อความแบบปกติไม่ได้; Ctrl+Click ที่ terminal เปิดลิงก์เองแอปไม่เห็นเหตุการณ์ จึงเปลี่ยนข้อความตอน Ctrl+Click ไม่ได้ — เปลี่ยนได้เฉพาะตอนแอป copy ให้เอง
+- ผู้ใช้เคาะ: เปิดเฉพาะหน้า Result (Recommended)
+ดีไซน์ล็อก: View.MouseMode เป็น CellMotion เฉพาะ modeShareResult (หน้าอื่นคง MouseModeNone), MouseClickMsg ปุ่มซ้ายที่กดบนบรรทัด Link (นับทั้งบรรทัด) = copy ลิงก์เต็ม + เปลี่ยน suffix บรรทัด Link เป็น "✓ Copied — paste it anywhere" แทน "(Ctrl+Click to open)" (ปุ่ม c เดิมทำพฤติกรรมเดียวกัน), สถานะ revoked ไม่ copy, ตำแหน่งบรรทัด Link คำนวณจากตัว render ชุดเดียวกันตอนรับคลิก (กัน row drift), ปุ่มอื่น/บรรทัดอื่นละเว้น
+Next: Round 24 dispatch — subagent เติม mouse handling ใน tuishell + เทสต์ synthetic MouseClickMsg (ในบรรทัด/นอกบรรทัด/revoked/โหมดอื่น), main re-verify + render + commit
+### Round 24 ผล click-to-copy (main-verified PASS)
+- View.MouseMode เป็น CellMotion เฉพาะ modeShareResult (หน้าอื่นคง None) — ยืนยันจาก go doc ของ Bubble Tea v2.4.1 และเรนเดอร์จริงที่ main ตรวจเอง; MouseClickMsg ปุ่มซ้าย press บน row ของบรรทัด Link (คำนวณจาก shareResultLines ซึ่งเป็นตัวเดียวกับ render กัน row drift, พิกัด Y เป็น 0-based ตาม type Mouse ของไลบรารี) เรียก copyShareLink helper ตัวเดียวกับปุ่ม c (tea.SetClipboard + shareCopied)
+- Suffix บรรทัด Link: ก่อน copy เป็น "(Ctrl+Click to open)" หลัง copy เปลี่ยนเป็น "✓ Copied — paste it anywhere" (เห็นจริงทั้งก่อน/หลังในเรนเดอร์, OSC8 hyperlink คงเดิม), revoked ไม่ copy, คลิกนอกบรรทัด/ปุ่มอื่น/release/โหมดอื่นไม่มีผลใด ๆ
+- Main รันซ้ำ: gofmt/vet/test ทุก package + linux build ผ่าน; share_click_test.go 6 เคสผ่าน (รวม width 24)
+- UNVERIFIED: คลิกจริงบน terminal ของผู้ใช้ (การส่งพิกัดและการชนกับ Ctrl+Click เปิดลิงก์ของ terminal แต่ละตัว), Linux runtime (build อย่างเดียว)
+Next: ผู้ใช้ลองคลิกบรรทัด Link บน terminal จริง; งานค้างเดิม Push Config จริงครั้งแรกต้องตรวจ secret ใน opencode เองก่อน + approve แยก
 
 
 
