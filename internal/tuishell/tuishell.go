@@ -1157,6 +1157,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updatePaste(msg.Content)
 	case tea.PasteStartMsg, tea.PasteEndMsg:
 		return m, nil
+	case tea.MouseClickMsg:
+		return m.updateMouseClick(msg)
 	case tea.KeyPressMsg:
 		return m.updateKey(msg)
 	}
@@ -1533,6 +1535,37 @@ func (m Model) updateSetupKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 }
 
+// copyShareLink is the single copy path for the c key and for a click on
+// the Link line: both set shareCopied and hand the full URL to the
+// clipboard via tea.SetClipboard.
+func (m Model) copyShareLink() (tea.Model, tea.Cmd) {
+	if m.shareBusy || m.shareRevoked || m.shareResult.URL == "" {
+		return m, nil
+	}
+	m.shareCopied = true
+	return m, tea.SetClipboard(m.shareResult.URL)
+}
+
+// updateMouseClick handles a mouse-button press. Bubble Tea mouse
+// coordinates are zero-based (0,0 = upper-left corner), so msg.Y compares
+// directly against the rendered line index. Only a left press on the Link
+// line of the result screen copies; releases arrive as the distinct
+// tea.MouseReleaseMsg type and fall through Update untouched, as do all
+// other modes, buttons, and off-screen coordinates.
+func (m Model) updateMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
+	if m.mode != modeShareResult || msg.Button != tea.MouseLeft || msg.X < 0 || msg.Y < 0 {
+		return m, nil
+	}
+	if m.shareRevoked || m.shareResult.URL == "" {
+		return m, nil
+	}
+	_, row := m.shareResultLines()
+	if row < 0 || int(msg.Y) != row {
+		return m, nil
+	}
+	return m.copyShareLink()
+}
+
 func (m Model) updateShareKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	n := len(shareExpiryLadder)
@@ -1610,11 +1643,7 @@ func (m Model) updateShareKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		case "c":
-			if m.shareBusy || m.shareRevoked || m.shareResult.URL == "" {
-				return m, nil
-			}
-			m.shareCopied = true
-			return m, tea.SetClipboard(m.shareResult.URL)
+			return m.copyShareLink()
 		case "d":
 			if m.shareBusy || m.shareRevoked || m.shareResult.URL == "" || m.shareResult.Key == "" || m.backend == nil {
 				return m, nil
@@ -1905,6 +1934,12 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 func (m Model) View() tea.View {
 	v := tea.NewView(m.render())
 	v.AltScreen = true
+	// Mouse mode only on the share-result screen, so clicking its Link
+	// line can copy; every other screen keeps MouseModeNone so the
+	// terminal's own text selection keeps working there.
+	if m.mode == modeShareResult {
+		v.MouseMode = tea.MouseModeCellMotion
+	}
 	// Bracketed paste is on by default in Bubble Tea v2 (this flag
 	// only disables it); keep it explicit so terminals send Ctrl+V
 	// pastes as tea.PasteMsg instead of bare keystrokes.
@@ -2620,12 +2655,17 @@ func (m Model) shareLinkBase() string {
 // shareLinkLine renders the result link without printing the full URL: the
 // visible text is "Link: <basename>" plus a short hint, and (while the link
 // is live) the basename carries an OSC 8 hyperlink to the full URL so
-// Ctrl+Click opens it. The visible text is truncated to the terminal width
+// Ctrl+Click opens it (handled by the terminal). After a copy via the c
+// key or a click on this line the hint reads "✓ Copied — paste it anywhere".
+// The visible text is truncated to the terminal width
 // with the ANSI-aware ansi.Truncate before any escape sequences are added,
 // so a narrow terminal can never cut an escape sequence in half.
 func (m Model) shareLinkLine(w int) string {
 	prefix := "Link: "
 	suffix := " (Ctrl+Click to open)"
+	if m.shareCopied {
+		suffix = " ✓ Copied — paste it anywhere"
+	}
 	if m.shareRevoked {
 		suffix = " (revoked)"
 	}
@@ -2648,7 +2688,11 @@ func (m Model) shareLinkLine(w int) string {
 	return prefix + linkStyle.Render(disp) + suffix
 }
 
-func (m Model) shareResultRender() string {
+// shareResultLines builds the result screen lines and reports the index
+// of the Link line (-1 when there is none, e.g. the share-failed screen).
+// Rendering and mouse hit-testing share this so the click row can never
+// drift from what is on screen.
+func (m Model) shareResultLines() ([]string, int) {
 	w := m.effectiveWidth()
 	lines := []string{
 		styleBold.Render("storage-cf"),
@@ -2659,9 +2703,10 @@ func (m Model) shareResultRender() string {
 		lines = append(lines, styleRed.Render(truncateRunes(m.shareErr, w)))
 		lines = append(lines, m.separatorLine())
 		lines = append(lines, truncateRunes("esc back", w))
-		return strings.Join(lines, "\n")
+		return lines, -1
 	}
 	lines = append(lines, styleBold.Render("Link ready"))
+	linkRow := len(lines)
 	lines = append(lines, m.shareLinkLine(w))
 	lines = append(lines, truncateRunes(fmt.Sprintf("Expires: %s (%s)", m.shareResult.ExpiresAt.Format(time.RFC3339), m.shareExpiryLabel()), w))
 	if m.shareResult.Key != "" {
@@ -2705,6 +2750,11 @@ func (m Model) shareResultRender() string {
 	}
 	lines = append(lines, m.separatorLine())
 	lines = append(lines, truncateRunes("c copy link  d revoke link  esc back", w))
+	return lines, linkRow
+}
+
+func (m Model) shareResultRender() string {
+	lines, _ := m.shareResultLines()
 	return strings.Join(lines, "\n")
 }
 
