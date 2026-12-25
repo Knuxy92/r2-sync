@@ -1,4 +1,4 @@
-# Storage-cf — Plan Index
+# r2-sync — Plan Index
 
 เป้าหมาย: TUI sync configuration (เริ่มจาก Skills ใน `.agents`) ขึ้น/ลง Cloudflare R2
 ข้ามเครื่อง Windows/Linux แทน git ที่ยุ่งยาก
