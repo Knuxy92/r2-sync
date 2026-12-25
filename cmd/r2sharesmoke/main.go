@@ -23,10 +23,10 @@ import (
 	"strings"
 	"time"
 
-	"storage-cf/internal/config"
-	"storage-cf/internal/customcfg"
-	"storage-cf/internal/remote"
-	"storage-cf/internal/share"
+	"r2-sync/internal/config"
+	"r2-sync/internal/customcfg"
+	"r2-sync/internal/remote"
+	"r2-sync/internal/share"
 )
 
 var (
@@ -164,7 +164,7 @@ func run() int {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	tmpDir, err := os.MkdirTemp("", "storage-cf-sharesmoke-*")
+	tmpDir, err := os.MkdirTemp("", "r2-sync-sharesmoke-*")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", sanitize(err.Error(), cfg))
 		return 1

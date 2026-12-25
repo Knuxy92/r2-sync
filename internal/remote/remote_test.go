@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"storage-cf/internal/config"
+	"r2-sync/internal/config"
 )
 
 func mustPut(t *testing.T, r Remote, key, body string) {

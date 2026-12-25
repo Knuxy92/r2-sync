@@ -19,8 +19,8 @@ import (
 	"strings"
 	"time"
 
-	"storage-cf/internal/customcfg"
-	"storage-cf/internal/remote"
+	"r2-sync/internal/customcfg"
+	"r2-sync/internal/remote"
 )
 
 // maxExpiry is the presign ceiling (7 days).

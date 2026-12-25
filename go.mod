@@ -1,4 +1,4 @@
-module storage-cf
+module r2-sync
 
 go 1.27.5
 

@@ -9,7 +9,7 @@ import (
 
 	"golang.org/x/term"
 
-	"storage-cf/internal/config"
+	"r2-sync/internal/config"
 )
 
 var setupKeys = []string{
@@ -73,5 +73,5 @@ func writeMissingConfigHint(out io.Writer, missing []string) {
 	for _, key := range setupKeys {
 		fmt.Fprintf(out, "%s=\n", key)
 	}
-	fmt.Fprintln(out, "Or set these variables in your environment, or run storage-cf in a terminal to use the setup screen.")
+	fmt.Fprintln(out, "Or set these variables in your environment, or run r2-sync in a terminal to use the setup screen.")
 }

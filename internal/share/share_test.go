@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"storage-cf/internal/customcfg"
-	"storage-cf/internal/remote"
+	"r2-sync/internal/customcfg"
+	"r2-sync/internal/remote"
 )
 
 func writeFile(t *testing.T, p, content string) {

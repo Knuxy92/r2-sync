@@ -646,8 +646,8 @@ func TestHomeHeaderWelcomeMenuAlignAndWarnings(t *testing.T) {
 	}
 	first := stripANSIForTest(lines[0])
 	plainView := stripANSIForTest(view)
-	if !strings.HasPrefix(first, "storage-cf") {
-		t.Fatalf("home first line should start with storage-cf: %q\n%s", first, view)
+	if !strings.HasPrefix(first, "r2-sync") {
+		t.Fatalf("home first line should start with r2-sync: %q\n%s", first, view)
 	}
 	if !strings.HasSuffix(first, "* R2 connected (mock)") {
 		t.Fatalf("home first line should end with status: %q\n%s", first, view)
@@ -793,7 +793,7 @@ func TestHomeNarrowWidthFallbackNoOverflow(t *testing.T) {
 		t.Fatalf("narrow home should not use 3D banner:\n%s", view)
 	}
 	first := stripANSIForTest(strings.Split(view, "\n")[0])
-	if !strings.Contains(first, "storage-cf") || !strings.Contains(first, "* R2 connected (mock)") {
+	if !strings.Contains(first, "r2-sync") || !strings.Contains(first, "* R2 connected (mock)") {
 		t.Fatalf("narrow header should keep status on first line: %q\n%s", first, view)
 	}
 	for _, line := range strings.Split(view, "\n") {

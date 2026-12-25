@@ -11,13 +11,13 @@ import (
 	"strings"
 	"time"
 
-	"storage-cf/internal/config"
-	"storage-cf/internal/customcfg"
-	"storage-cf/internal/localtree"
-	"storage-cf/internal/remote"
-	"storage-cf/internal/share"
-	"storage-cf/internal/syncengine"
-	"storage-cf/internal/tuishell"
+	"r2-sync/internal/config"
+	"r2-sync/internal/customcfg"
+	"r2-sync/internal/localtree"
+	"r2-sync/internal/remote"
+	"r2-sync/internal/share"
+	"r2-sync/internal/syncengine"
+	"r2-sync/internal/tuishell"
 )
 
 // backend is the real tuishell.Backend: it adapts the sync engine to the

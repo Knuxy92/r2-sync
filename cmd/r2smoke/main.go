@@ -19,10 +19,10 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 
-	"storage-cf/internal/config"
-	"storage-cf/internal/localtree"
-	"storage-cf/internal/remote"
-	"storage-cf/internal/syncengine"
+	"r2-sync/internal/config"
+	"r2-sync/internal/localtree"
+	"r2-sync/internal/remote"
+	"r2-sync/internal/syncengine"
 )
 
 type fixture struct {
@@ -92,14 +92,14 @@ func run() int {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	srcDir, err := os.MkdirTemp("", "storage-cf-smoke-src-*")
+	srcDir, err := os.MkdirTemp("", "r2-sync-smoke-src-*")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", sanitize(err.Error(), cfg))
 		return 1
 	}
 	defer os.RemoveAll(srcDir)
 
-	destDir, err := os.MkdirTemp("", "storage-cf-smoke-dest-*")
+	destDir, err := os.MkdirTemp("", "r2-sync-smoke-dest-*")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", sanitize(err.Error(), cfg))
 		return 1

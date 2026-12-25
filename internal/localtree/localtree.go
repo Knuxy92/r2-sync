@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 
-	"storage-cf/internal/config"
+	"r2-sync/internal/config"
 )
 
 // Entry is one regular file found under a sync root.

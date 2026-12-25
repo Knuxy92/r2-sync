@@ -1,8 +1,8 @@
-// Package tuishell is the Bubble Tea v2 shell for storage-cf. It imports
+// Package tuishell is the Bubble Tea v2 shell for r2-sync. It imports
 // no engine/repository code: all data arrives through the Backend seam
 // (backend.go). MockBackend serves the original mock dataset for
 // cmd/tui-preview and the shell tests; the real backend lives in
-// cmd/storage-cf.
+// cmd/r2-sync.
 package tuishell
 
 import (
@@ -1976,7 +1976,7 @@ func formatSize(b int64) string {
 
 func (m Model) headerLine() string {
 	root := m.root()
-	leftPlain := fmt.Sprintf("storage-cf   %s -> %s", root.name, root.prefix)
+	leftPlain := fmt.Sprintf("r2-sync   %s -> %s", root.name, root.prefix)
 	rightPlain := "[tab] root"
 	w := m.effectiveWidth()
 	if runeLen(leftPlain)+1+runeLen(rightPlain) > w {
@@ -2377,7 +2377,7 @@ func (m Model) homeEntryLine(idx int, e HomeEntry, titleCol int, w int) string {
 }
 
 func (m Model) homeHeaderLines(w int) []string {
-	left := "storage-cf"
+	left := "r2-sync"
 	label := "R2 disconnected"
 	st := styleRed
 	if m.homeConn {
@@ -2577,7 +2577,7 @@ func (m Model) shareExpiryLabel() string {
 func (m Model) shareConfirmRender() string {
 	w := m.effectiveWidth()
 	lines := []string{
-		styleBold.Render("storage-cf"),
+		styleBold.Render("r2-sync"),
 		"",
 		styleBold.Render("Share file"),
 		truncateRunes("  "+m.sharePath, w),
@@ -2622,7 +2622,7 @@ func (m Model) shareProgressRender() string {
 	}
 	bar := strings.Repeat("#", filled) + strings.Repeat("-", 16-filled)
 	lines := []string{
-		styleBold.Render("storage-cf"),
+		styleBold.Render("r2-sync"),
 		"",
 		styleBold.Render(truncateRunes("Sharing "+base, w)),
 		truncateRunes(fmt.Sprintf("  [%s]  %d/%d", bar, m.shareDone, m.shareTotal), w),
@@ -2695,7 +2695,7 @@ func (m Model) shareLinkLine(w int) string {
 func (m Model) shareResultLines() ([]string, int) {
 	w := m.effectiveWidth()
 	lines := []string{
-		styleBold.Render("storage-cf"),
+		styleBold.Render("r2-sync"),
 		"",
 	}
 	if m.shareErr != "" && m.shareResult.URL == "" {

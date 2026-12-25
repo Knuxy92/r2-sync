@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"storage-cf/internal/config"
-	"storage-cf/internal/localtree"
-	"storage-cf/internal/remote"
+	"r2-sync/internal/config"
+	"r2-sync/internal/localtree"
+	"r2-sync/internal/remote"
 )
 
 func writeFiles(t *testing.T, dir string, files map[string]string) {
@@ -631,7 +631,7 @@ func assertNoPullTemps(t *testing.T, dir string) {
 		if err != nil {
 			return err
 		}
-		if strings.Contains(info.Name(), ".storage-cf-pull-") {
+		if strings.Contains(info.Name(), ".r2-sync-pull-") {
 			t.Errorf("leftover pull temp file %q", path)
 		}
 		return nil

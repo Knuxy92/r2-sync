@@ -12,7 +12,7 @@ const (
 	statusSynced
 )
 
-// Exported aliases so the real backend (cmd/storage-cf) can build
+// Exported aliases so the real backend (cmd/r2-sync) can build
 // EntryDTO values without naming the unexported status type.
 const (
 	StatusLocalOnly  status = statusLocalOnly

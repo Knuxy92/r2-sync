@@ -13,7 +13,7 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 
-	"storage-cf/internal/config"
+	"r2-sync/internal/config"
 )
 
 // R2 is a Remote adapter backed by Cloudflare R2 over its S3-compatible API.

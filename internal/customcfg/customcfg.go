@@ -10,7 +10,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"storage-cf/internal/config"
+	"r2-sync/internal/config"
 )
 
 // File is the top-level structure of config.yaml.

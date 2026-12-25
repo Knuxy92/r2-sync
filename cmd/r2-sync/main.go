@@ -7,11 +7,11 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"storage-cf/internal/config"
-	"storage-cf/internal/customcfg"
-	"storage-cf/internal/remote"
-	"storage-cf/internal/syncengine"
-	"storage-cf/internal/tuishell"
+	"r2-sync/internal/config"
+	"r2-sync/internal/customcfg"
+	"r2-sync/internal/remote"
+	"r2-sync/internal/syncengine"
+	"r2-sync/internal/tuishell"
 )
 
 func main() {

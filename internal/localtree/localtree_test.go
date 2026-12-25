@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"storage-cf/internal/config"
+	"r2-sync/internal/config"
 )
 
 const (

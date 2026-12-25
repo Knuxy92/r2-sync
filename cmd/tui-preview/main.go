@@ -6,7 +6,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"storage-cf/internal/tuishell"
+	"r2-sync/internal/tuishell"
 )
 
 func main() {

@@ -1,4 +1,4 @@
 .env
 *.exe
-/storage-cf
-/storage-cf.exe
+/r2-sync
+/r2-sync.exe

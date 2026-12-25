@@ -23,9 +23,9 @@ import (
 	"strings"
 	"sync"
 
-	"storage-cf/internal/config"
-	"storage-cf/internal/localtree"
-	"storage-cf/internal/remote"
+	"r2-sync/internal/config"
+	"r2-sync/internal/localtree"
+	"r2-sync/internal/remote"
 )
 
 // Status classifies one file in a diff Plan.
@@ -514,7 +514,7 @@ func (s *Syncer) downloadOne(ctx context.Context, prefix, localRoot string, e Pl
 		rc.Close()
 		return fmt.Errorf("sync: create directory for %q: %w", e.RelPath, err)
 	}
-	tmp, err := os.CreateTemp(dir, ".storage-cf-pull-*")
+	tmp, err := os.CreateTemp(dir, ".r2-sync-pull-*")
 	if err != nil {
 		rc.Close()
 		return fmt.Errorf("sync: create temp file for %q: %w", e.RelPath, err)
