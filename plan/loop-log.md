@@ -461,6 +461,20 @@ Next: Round 22 dispatch — subagent เติมป้ายใน homeRender +
 - เทสต์ใหม่ 4 เคส (ปกติ/setup-needed/disconnected/จอแคบ width 10,24); Main รันซ้ำ gofmt/vet/test ทุก package ผ่าน + เรนเดอร์ภาพจริงจาก View.Content ที่ width 80 และ 24 ป้ายอยู่เหนือเส้นคั่นพอดี จอแคบ truncate ไม่ล้น (effectiveWidth clamp ขั้นต่ำ 24 เป็นพฤติกรรมเดิมทุกหน้า ไม่ได้แก้รอบนี้)
 - UNVERIFIED: ป้ายบน terminal จริง (พิสูจน์ระดับเรนเดอร์ในเทสต์) และการลากวางจริงยังรอผู้ใช้ลองเอง
 Next: ผู้ใช้ลองลากไฟล์เข้า terminal จากหน้า Home ได้เลยป้ายบอกไว้แล้ว; งานค้างเดิม Push Config จริงครั้งแรกต้องตรวจ secret ใน opencode เองก่อน + approve แยก
+### Round 23 — ลิงก์แชร์ Ctrl+Click + copy, ป้าย drop เพิ่ม "/ Folder" (ผู้ใช้ขอ)
+จากภาพผลแชร์จริงของผู้ใช้ (ลากโฟลเดอร์แชร์ได้ 624 ไฟล์ ลิงก์ยาวเต็มบรรทัดถูกจอตัด): ผู้ใช้ขอ "Ctrl Click To Herf" + "Click To copy" และให้ป้าย Home เป็น "Drag Drop Here To Share File / Folder"
+ดีไซน์ที่ล็อกโดย main:
+- ป้าย Home เปลี่ยนข้อความตามคำผู้ใช้เป๊ะ: "Drag Drop Here To Share File / Folder" (สไตล์/ตำแหน่งเดิม)
+- ผลแชร์เลิกพิมพ์ URL เต็มเป็นข้อความ: แสดง "Link: <basename ของ Key>" เป็น OSC8 hyperlink (Ctrl+Click เปิดเบราว์เซอร์บนเทอร์มินัลที่รองรับ) + footer บอก ctrl+click เปิด / c copy — ห้ามเอา escape sequence ไปผ่าน truncate แบบ rune (ตัดข้อความแสดงผลก่อนค่อยหุ้ม hyperlink, วัดความกว้างแบบ ANSI-aware)
+- ปุ่ม c ในหน้า result = copy ลิงก์เต็มลง clipboard พร้อม feedback "Link copied" — ต้องเช็ค API clipboard/OSC52 ที่มีจริงใน bubbletea v2.4.1 และ deps ใน go.mod ปัจจุบันก่อน (go doc + grep module cache); ถ้าไม่มีทางทำได้โดยไม่เพิ่ม dependency ใหม่ให้หยุดรายงานทางเลือกใน FOUND ห้ามเพิ่ม dep เงียบ ๆ; mouse click-to-copy ทำเฉพาะถ้าไม่ต้องเปิดโหมดใหม่ที่กระทบเทอร์มินัล
+Next: Round 23 dispatch — subagent เช็ค API hyperlink/clipboard จริงแล้วทำตามสเปกนี้, main เรนเดอร์ตรวจภาพ result + commit
+### Round 23 ผล hyperlink + copy (main-verified PASS)
+- ผลแชร์ไม่พิมพ์ URL เต็มเป็นข้อความอีก: แสดง "Link: <basename ของ Key>" เป็น OSC8 hyperlink ผ่าน lipgloss Style.Hyperlink (Ctrl+Click เปิดลิงก์บนเทอร์มินัลที่รองรับ) + ข้อความ "(Ctrl+Click to open)" (หล่นเองบนจอแคบ) — ตัดข้อความที่จะแสดงด้วย ansi.Truncate ก่อนหุ้ม hyperlink ไม่แตะ escape; ขนาด/Key/Skipped/คำเตือนคงเดิม
+- ปุ่ม c ในหน้า result copy URL เต็มด้วย tea.SetClipboard (Bubble Tea v2.4.1 ส่ง OSC52 ผ่าน program loop เอง ไม่เขียน stdout ดิบ) พร้อม feedback "Link copied"; revoked แล้ว basename เป็นสีเทาไม่มี hyperlink และ c/d ไม่ทำงาน; ไม่เปิด mouse mode รอบนี้ (MouseMode ไม่เคยเปิด การเปิดจะเปลี่ยนพฤติกรรมเลือกข้อความของเทอร์มินัล)
+- ป้าย Home เปลี่ยนเป็น "Drag Drop Here To Share File / Folder" ตามคำผู้ใช้เป๊ะ; go.mod ขยับ charmbracelet/x/ansi จาก indirect เป็น direct เท่านั้น (go mod tidy, ไม่มี dep ใหม่)
+- Main รันซ้ำ gofmt/vet/test ทุก package ผ่าน + เรนเดอร์จริงจาก View.Content ที่ width 80/24: Home มีป้ายใหม่, Result มี OSC8 target URL เต็มแต่ข้อความเห็นสั้น, จอแคบไม่ล้น
+- UNVERIFIED: Ctrl+Click เปิดลิงก์และ OSC52 copy บน terminal จริงของผู้ใช้ (การรองรับ OSC8/OSC52 ต่างกันแต่ละตัว), Linux runtime
+Next: ผู้ใช้ลอง Ctrl+Click ที่ชื่อไฟล์และกด c บน terminal จริง; งานค้างเดิม Push Config จริงครั้งแรกต้องตรวจ secret ใน opencode เองก่อน + approve แยก
 
 
 
