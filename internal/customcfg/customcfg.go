@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -14,7 +15,64 @@ import (
 
 // File is the top-level structure of config.yaml.
 type File struct {
-	Custom []Entry `yaml:"custom"`
+	Custom []Entry       `yaml:"custom"`
+	Share  *ShareSection `yaml:"share"`
+}
+
+// ShareSection is the share: section of config.yaml.
+type ShareSection struct {
+	Exclude map[string]bool `yaml:"exclude"`
+}
+
+// ShareRules lists the canonical share.exclude rule names, in order.
+var ShareRules = []string{"envFiles", "secretKeys", "vcs", "nodeModules", "buildOutputs", "pythonCache", "osJunk", "logsTemp"}
+
+// SharePolicy is the resolved share.exclude policy.
+type SharePolicy struct {
+	Exclude map[string]bool
+}
+
+// Excluded reports whether rule is excluded. Rules absent from the
+// map are not excluded.
+func (p SharePolicy) Excluded(rule string) bool {
+	return p.Exclude[rule]
+}
+
+// ResolveShare resolves f.Share into a SharePolicy. Every rule defaults
+// to excluded; rules named in share.exclude use the configured value.
+// envFiles and secretKeys are hard security rules: always excluded,
+// cannot be disabled via config.
+func ResolveShare(f *File) (SharePolicy, error) {
+	exclude := make(map[string]bool, len(ShareRules))
+	for _, rule := range ShareRules {
+		exclude[rule] = true
+	}
+	if f == nil || f.Share == nil || len(f.Share.Exclude) == 0 {
+		return SharePolicy{Exclude: exclude}, nil
+	}
+	known := make(map[string]bool, len(ShareRules))
+	for _, rule := range ShareRules {
+		known[rule] = true
+	}
+	var unknown []string
+	for name := range f.Share.Exclude {
+		if !known[name] {
+			unknown = append(unknown, name)
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return SharePolicy{}, fmt.Errorf("unknown share exclude rule %q", unknown[0])
+	}
+	for _, rule := range ShareRules {
+		if v, ok := f.Share.Exclude[rule]; ok {
+			exclude[rule] = v
+		}
+	}
+	// Hard security rule: envFiles/secretKeys cannot be disabled via config.
+	exclude["envFiles"] = true
+	exclude["secretKeys"] = true
+	return SharePolicy{Exclude: exclude}, nil
 }
 
 // Entry is one custom root as written in config.yaml.

@@ -235,3 +235,176 @@ func TestResolveExpandTilde(t *testing.T) {
 		t.Errorf("~/x entry = %+v, want LocalPath %q", resolved[1], want)
 	}
 }
+
+func assertShareExcluded(t *testing.T, p SharePolicy, want map[string]bool) {
+	t.Helper()
+	for _, rule := range ShareRules {
+		if got := p.Excluded(rule); got != want[rule] {
+			t.Errorf("Excluded(%q) = %v, want %v", rule, got, want[rule])
+		}
+		if got := p.Exclude[rule]; got != want[rule] {
+			t.Errorf("Exclude[%q] = %v, want %v", rule, got, want[rule])
+		}
+	}
+}
+
+func allShareRulesExcluded() map[string]bool {
+	want := make(map[string]bool, len(ShareRules))
+	for _, rule := range ShareRules {
+		want[rule] = true
+	}
+	return want
+}
+
+func TestResolveShareNoSectionDefaultsAllExcluded(t *testing.T) {
+	for name, f := range map[string]*File{
+		"nil file":      nil,
+		"empty file":    {},
+		"share no excl": {Share: &ShareSection{}},
+		"empty exclude": {Share: &ShareSection{Exclude: map[string]bool{}}},
+	} {
+		p, err := ResolveShare(f)
+		if err != nil {
+			t.Fatalf("%s: ResolveShare: %v", name, err)
+		}
+		assertShareExcluded(t, p, allShareRulesExcluded())
+		if p.Excluded("notARule") {
+			t.Errorf("%s: Excluded(unknown rule) = true, want false for rule absent from map", name)
+		}
+	}
+}
+
+func TestResolveShareDisableNodeModulesOnly(t *testing.T) {
+	f := &File{Share: &ShareSection{Exclude: map[string]bool{"nodeModules": false}}}
+	p, err := ResolveShare(f)
+	if err != nil {
+		t.Fatalf("ResolveShare: %v", err)
+	}
+	want := allShareRulesExcluded()
+	want["nodeModules"] = false
+	assertShareExcluded(t, p, want)
+}
+
+func TestResolveShareHardRulesLocked(t *testing.T) {
+	f := &File{Share: &ShareSection{Exclude: map[string]bool{
+		"envFiles":    false,
+		"secretKeys":  false,
+		"nodeModules": false,
+	}}}
+	p, err := ResolveShare(f)
+	if err != nil {
+		t.Fatalf("ResolveShare: %v", err)
+	}
+	want := allShareRulesExcluded()
+	want["nodeModules"] = false
+	assertShareExcluded(t, p, want)
+	if !p.Excluded("envFiles") || !p.Excluded("secretKeys") {
+		t.Errorf("Excluded(envFiles/secretKeys) = %v/%v, want true/true (hard rules)",
+			p.Excluded("envFiles"), p.Excluded("secretKeys"))
+	}
+}
+
+func TestResolveShareUnknownRuleError(t *testing.T) {
+	f := &File{Share: &ShareSection{Exclude: map[string]bool{"bogusRule": false}}}
+	_, err := ResolveShare(f)
+	if err == nil {
+		t.Fatal("ResolveShare unknown rule: want error, got nil")
+	}
+	if !strings.Contains(err.Error(), "bogusRule") {
+		t.Errorf("error %q does not name unknown rule %q", err.Error(), "bogusRule")
+	}
+	// Deterministic: with several unknown rules, report the smallest name.
+	f = &File{Share: &ShareSection{Exclude: map[string]bool{"zzzUnknown": true, "aaaUnknown": true}}}
+	_, err = ResolveShare(f)
+	if err == nil {
+		t.Fatal("ResolveShare unknown rules: want error, got nil")
+	}
+	if !strings.Contains(err.Error(), "aaaUnknown") {
+		t.Errorf("error %q does not name smallest unknown rule %q", err.Error(), "aaaUnknown")
+	}
+}
+
+func TestLoadShareExcludeFromYAML(t *testing.T) {
+	content := "share:\n" +
+		"  exclude:\n" +
+		"    envFiles: true\n" +
+		"    secretKeys: true\n" +
+		"    vcs: false\n" +
+		"    nodeModules: false\n" +
+		"    buildOutputs: true\n" +
+		"    pythonCache: false\n" +
+		"    osJunk: true\n" +
+		"    logsTemp: false\n"
+	path := writeYAML(t, content)
+	f, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if f.Share == nil {
+		t.Fatal("Share = nil, want share section loaded")
+	}
+	p, err := ResolveShare(f)
+	if err != nil {
+		t.Fatalf("ResolveShare: %v", err)
+	}
+	assertShareExcluded(t, p, map[string]bool{
+		"envFiles":     true,
+		"secretKeys":   true,
+		"vcs":          false,
+		"nodeModules":  false,
+		"buildOutputs": true,
+		"pythonCache":  false,
+		"osJunk":       true,
+		"logsTemp":     false,
+	})
+}
+
+func TestLoadCustomAndShareTogether(t *testing.T) {
+	home := t.TempDir()
+	target := filepath.Join(home, "Projects")
+	mustMkdir(t, target)
+	content := "custom:\n" +
+		"  - title: Projects\n" +
+		"    des: My project files\n" +
+		"    config:\n" +
+		"      pathTarget: " + filepath.ToSlash(target) + "\n" +
+		"      pullPath: ~/dev/Projects\n" +
+		"share:\n" +
+		"  exclude:\n" +
+		"    nodeModules: false\n" +
+		"    buildOutputs: false\n" +
+		"    envFiles: false\n"
+	path := writeYAML(t, content)
+	f, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(f.Custom) != 1 {
+		t.Fatalf("Custom = %+v, want 1 entry", f.Custom)
+	}
+	resolved := Resolve(f, home, []string{"Skills", "Config"})
+	if len(resolved) != 1 || resolved[0].Root == nil {
+		t.Fatalf("resolved = %+v, want 1 enabled entry", resolved)
+	}
+	r := resolved[0]
+	if r.Title != "Projects" || r.Des != "My project files" {
+		t.Errorf("Title/Des = %q/%q, want Projects/My project files", r.Title, r.Des)
+	}
+	if r.Root.Name != "Projects" || r.Root.RemotePrefix != "Projects/" {
+		t.Errorf("Root Name/RemotePrefix = %q/%q, want Projects/Projects/", r.Root.Name, r.Root.RemotePrefix)
+	}
+	if r.Root.LocalPath != filepath.ToSlash(target) {
+		t.Errorf("Root.LocalPath = %q, want %q", r.Root.LocalPath, filepath.ToSlash(target))
+	}
+	if want := filepath.Join(home, "dev", "Projects"); r.Root.PullLocalPath != want {
+		t.Errorf("Root.PullLocalPath = %q, want %q", r.Root.PullLocalPath, want)
+	}
+	p, err := ResolveShare(f)
+	if err != nil {
+		t.Fatalf("ResolveShare: %v", err)
+	}
+	want := allShareRulesExcluded()
+	want["nodeModules"] = false
+	want["buildOutputs"] = false
+	assertShareExcluded(t, p, want)
+}
