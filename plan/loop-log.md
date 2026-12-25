@@ -427,6 +427,17 @@ Next: Round 19b-fix — isVCS เหลือ exact name {.git,.svn,.hg} + เ�
 - 19b-fix: isVCS เหลือ exact name {.git,.svn,.hg} — .github/ และ .gitignore แชร์ได้ ส่วน .git/ ยังถูก prune (เทสต์ใหม่พิสูจน์, main รันซ้ำ gofmt/vet/test ผ่าน)
 - UNVERIFIED: presign/delete บน R2 จริง (Fake ล้วน), symlink walker บน Windows จริง (เครื่องสร้าง symlink ไม่ได้ เคสเดียวกับ localtree)
 Next: Phase 3 Round 20 — tuishell รับ drop path จาก PasteMsg + หน้ายืนยันเลือกอายุ (1h 3h 5h 1d 3d 7d, default 1d) + progress/result/revoke ผ่าน Backend.Share/DeleteShare
+### Round 20 รอบแรกสะดุด quota — partial ค้าง + retry (2026-12-25)
+- Subagent รอบแรกขึ้น free usage limit กลางงาน แต่ทิ้งของค้างไว้เยอะ: modified 8 ไฟล์ + untracked internal/tuishell/share_test.go (HEAD 02bf690 ยังไม่ commit ทับ)
+- Main ตรวจสภาพจริง: go vet ผ่าน, linux build ผ่าน แต่ go test ./... FAIL ที่ internal/tuishell — panic "close of closed channel" ใน startShareCmd.func1 (tuishell.go:1219 defer close(ch)) เฉพาะ TestShareEnterProgressThenResult และ gofmt -l ค้าง internal/tuishell/backend_test.go; plan/usage.md ยังไม่ถูกแตะ
+Next: Round 20 completion (fresh subagent) — หาสาเหตุ double-close ให้จบ (ห้ามปิด channel ซ้ำ), audit งานค้างเทียบ brief Round 20, เติม usage.md โน้ต paste/drop แล้ว main re-verify + commit
+### Round 20 ผล Phase 3 drop/share (main-verified PASS) — ปิด Step 11 (เหลือ smoke)
+- tuishell: PasteMsg ใน Home/List ที่ไม่ใช่ searching ตีความเป็น drop path (parseDroppedPaths ตัด CR/quote หุ้ม + sanitize เดิม) เปิด shareConfirm เลือกอายุ ladder 1h-7d default 1d, progress แถบ Done/Total, result โชว์ URL/วันหมดอายุ/Key/Files/Size/Skipped (สูงสุด 8 + "… and N more") + คำเตือน anyone-with-link, ปุ่ม d revoke กันกดซ้ำ; setup/search paste คงพฤติกรรม Round 18 เดิมทุกอย่าง
+- ต้นเหตุ panic รอบแรก: เทสต์ขับ share opCmd ซ้ำเอง (ไม่ใช่ Bubble Tea runtime) — แก้เทสต์ให้ execute ครั้งเดียวแบบ push/pull และ production กัน reissue ซ้ำด้วย sync.Once + done/mu guard ใน startShareCmd (cb ส่งเข้า channel ปิดไม่ได้, ไม่ใช้ recover)
+- cmd backend: Share/DeleteShare ผ่าน share.Service + policy จาก ResolveShare ใน config.yaml (guard "R2 not configured" ตอน config ไม่ครบ, DeleteShare ปฏิเสธ key ไม่ขึ้นต้น Share/), main โหลด policy แล้วส่งเข้า backend
+- Main รันซ้ำ: gofmt/vet/test ทุก package + linux build ผ่านหมด
+- UNVERIFIED: drag-drop/paste บน terminal จริง, presign/delete บน R2 จริง (Fake ล้วน), go test -race รันไม่ได้บนเครื่องนี้ (CGO ปิด) ชดเชยด้วย lock logic + เทสต์ double-execute ขนาน
+Next: Round 21 smoke บน R2 จริง — ใช้ prefix Share/<id> ของไฟล์เทสต์เท่านั้น (แยก approval): โยนไฟล์เล็กเข้า terminal จริง เปิดลิงก์โหลดก่อนหมดอายุ, กด revoke แล้วโหลดซ้ำต้องไม่ได้
 
 
 
