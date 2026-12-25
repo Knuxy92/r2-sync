@@ -75,8 +75,8 @@ func (c *Config) Missing() []string {
 
 // ValidateValue checks a single setup value for key and returns "" when
 // it is acceptable, otherwise a short error message naming the problem
-// (never the value itself). Unknown keys always pass. This is a UI/backend
-// layer check only; WriteEnvFile keeps its own empty/newline checks.
+// (never the value itself). Unknown keys always pass. WriteEnvFile applies
+// it to every non-empty managed value it writes.
 func ValidateValue(key, value string) string {
 	trimmed := strings.TrimSpace(value)
 	switch key {
@@ -216,17 +216,21 @@ func loadMerged(path string, lookup func(string) (string, bool)) (*Config, error
 	}
 
 	value := func(key string) string {
-		if v, ok := lookup(key); ok && v != "" {
-			return v
+		if v, ok := lookup(key); ok {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
 		}
 		return fileValues[key]
 	}
 
 	bucket := ""
 	for _, key := range []string{KeyBucketName, keyBucketNameAlias} {
-		if v, ok := lookup(key); ok && v != "" {
-			bucket = v
-			break
+		if v, ok := lookup(key); ok {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				bucket = trimmed
+				break
+			}
 		}
 	}
 	if bucket == "" {
@@ -248,61 +252,165 @@ func loadMerged(path string, lookup func(string) (string, bool)) (*Config, error
 }
 
 // WriteEnvFile writes the standard keys present in values (non-empty
-// only) as KEY=value lines in canonical order to path, creating the file
-// with 0600 permissions. A value containing a newline is rejected by key
-// name; errors never include values.
+// only, trimmed and validated) as KEY=value lines in canonical order to
+// path. Unknown KEY=VALUE pairs already in the file (not one of the four
+// standard keys, not comments) are preserved after the managed keys in
+// their original order. The file is replaced atomically via a temp file
+// in the same directory: sync, chmod 0600, then rename. An error naming
+// only the key is returned for invalid values; values are never dumped.
 func WriteEnvFile(path string, values map[string]string) error {
-	for key, val := range values {
-		if strings.ContainsAny(val, "\r\n") {
-			return fmt.Errorf("value for %s contains a newline", key)
-		}
+	if path == "" {
+		return fmt.Errorf("env file path is empty")
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		return fmt.Errorf("open env file for writing: %w", err)
-	}
+	managed := make([]envPair, 0, len(standardKeys))
 	for _, key := range standardKeys {
-		val, ok := values[key]
-		if !ok || val == "" {
+		raw, ok := values[key]
+		if !ok {
 			continue
 		}
-		if _, err := fmt.Fprintf(f, "%s=%s\n", key, val); err != nil {
-			_ = f.Close()
-			return fmt.Errorf("write env file: %w", err)
+		if strings.ContainsAny(raw, "\r\n") {
+			return fmt.Errorf("%s: value contains a newline", key)
+		}
+		val := strings.TrimSpace(raw)
+		if val == "" {
+			continue
+		}
+		if msg := ValidateValue(key, val); msg != "" {
+			return fmt.Errorf("%s: %s", key, msg)
+		}
+		managed = append(managed, envPair{key: key, val: val})
+	}
+	pairs, exists, err := readDotEnvPairs(path)
+	if err != nil {
+		return err
+	}
+	preserved := make([]string, 0)
+	for _, p := range pairs {
+		if isStandardKey(p.key) {
+			continue
+		}
+		preserved = append(preserved, p.raw)
+	}
+	if len(managed) == 0 && len(preserved) == 0 && !exists {
+		return fmt.Errorf("nothing to write: no values and no existing env file %q", path)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".env.tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp env file: %w", err)
+	}
+	tmpName := tmp.Name()
+	fail := func(err error) error {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	for _, p := range managed {
+		if _, err := fmt.Fprintf(tmp, "%s=%s\n", p.key, p.val); err != nil {
+			return fail(fmt.Errorf("write env file: %w", err))
 		}
 	}
-	if err := f.Close(); err != nil {
+	for _, raw := range preserved {
+		if _, err := fmt.Fprintf(tmp, "%s\n", raw); err != nil {
+			return fail(fmt.Errorf("write env file: %w", err))
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(fmt.Errorf("sync env file: %w", err))
+	}
+	// 0600 is explicit even though CreateTemp already uses it on Unix.
+	// On Windows POSIX permission bits have limited effect (not ACLs).
+	if err := tmp.Chmod(0600); err != nil {
+		return fail(fmt.Errorf("chmod env file: %w", err))
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
 		return fmt.Errorf("close env file: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("rename env file: %w", err)
 	}
 	return nil
 }
 
+type envPair struct {
+	key string
+	val string
+	// raw is the comment-stripped KEY=VALUE text, for verbatim preserve.
+	raw string
+}
+
+func isStandardKey(key string) bool {
+	for _, k := range standardKeys {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
 // readDotEnv parses a simple KEY=VALUE .env file. Blank lines and comments
-// are ignored, an optional "export " prefix is allowed, and matching single
-// or double quotes around a value are stripped.
+// are ignored, an optional "export" prefix followed by space/tab is
+// allowed, matching single or double quotes around a value are stripped,
+// a leading BOM is removed, and an inline comment starting at " #" or a
+// tab-# outside quotes is discarded. A duplicate key whose later value is
+// empty does not overwrite an earlier non-empty value.
 func readDotEnv(path string) (map[string]string, error) {
+	pairs, _, err := readDotEnvPairs(path)
+	if err != nil {
+		return nil, err
+	}
 	values := make(map[string]string)
+	for _, p := range pairs {
+		if p.val == "" {
+			if existing, ok := values[p.key]; ok && existing != "" {
+				continue
+			}
+		}
+		values[p.key] = p.val
+	}
+	return values, nil
+}
+
+// readDotEnvPairs returns the parsed pairs in file order and whether the
+// file existed. A missing file yields no pairs and exists=false.
+func readDotEnvPairs(path string) ([]envPair, bool, error) {
 	if path == "" {
-		return values, nil
+		return nil, false, nil
 	}
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return values, nil
+			return nil, false, nil
 		}
-		return nil, fmt.Errorf("open env file: %w", err)
+		return nil, false, fmt.Errorf("open env file: %w", err)
 	}
 	defer f.Close()
 
+	var pairs []envPair
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	lineNo := 0
+	first := true
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		lineNo++
+		text := scanner.Text()
+		isFirst := first
+		first = false
+		if isFirst {
+			text = strings.TrimPrefix(text, "\ufeff")
+		}
+		line := strings.TrimSpace(text)
+		if isFirst {
+			line = strings.TrimPrefix(line, "\ufeff")
+		}
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		line = strings.TrimPrefix(line, "export ")
-		key, val, found := strings.Cut(line, "=")
+		if strings.HasPrefix(line, "export") && len(line) > len("export") && (line[len("export")] == ' ' || line[len("export")] == '\t') {
+			line = strings.TrimLeft(line[len("export"):], " \t")
+		}
+		key, _, found := strings.Cut(line, "=")
 		if !found {
 			continue
 		}
@@ -310,17 +418,50 @@ func readDotEnv(path string) (map[string]string, error) {
 		if key == "" {
 			continue
 		}
-		val = strings.TrimSpace(val)
+		idx := strings.Index(line, "=")
+		valPart := strings.TrimSpace(stripInlineComment(line[idx+1:]))
+		val := valPart
 		if len(val) >= 2 {
-			first, last := val[0], val[len(val)-1]
-			if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+			firstCh, lastCh := val[0], val[len(val)-1]
+			if (firstCh == '"' && lastCh == '"') || (firstCh == '\'' && lastCh == '\'') {
 				val = val[1 : len(val)-1]
 			}
 		}
-		values[key] = val
+		raw := strings.TrimSpace(line[:idx+1] + valPart)
+		pairs = append(pairs, envPair{key: key, val: val, raw: raw})
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("read env file: %w", err)
+		return nil, false, fmt.Errorf("line %d: %w", lineNo+1, err)
 	}
-	return values, nil
+	return pairs, true, nil
+}
+
+// stripInlineComment cuts s at the first " #" or tab-# that lies outside
+// single and double quotes. A # inside quotes is kept verbatim.
+func stripInlineComment(s string) string {
+	inSingle, inDouble := false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case inDouble:
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+		case inSingle:
+			if c == '\'' {
+				inSingle = false
+			}
+		case c == '"':
+			inDouble = true
+		case c == '\'':
+			inSingle = true
+		case c == '#' && i > 0 && (s[i-1] == ' ' || s[i-1] == '\t'):
+			return s[:i]
+		}
+	}
+	return s
 }

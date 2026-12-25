@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -12,7 +13,7 @@ const (
 	dummyAccess  = "dummy-access-key"
 	dummySecret  = "dummy-secret-value"
 	dummyBucket  = "dummy-bucket"
-	dummyAccount = "dummy-account-id"
+	dummyAccount = "0123456789abcdef0123456789abcdef"
 )
 
 func writeEnv(t *testing.T, content string) string {
@@ -290,5 +291,108 @@ func TestDefaultRootsPullLocalPathEmpty(t *testing.T) {
 		if r.PullLocalPath != "" {
 			t.Errorf("root %q PullLocalPath = %q, want empty (uses LocalPath)", r.Name, r.PullLocalPath)
 		}
+	}
+}
+
+func TestReadDotEnvEdgeCases(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    map[string]string
+	}{
+		{
+			name:    "bom stripped",
+			content: "\ufeffKEY=value\nOTHER=x\n",
+			want:    map[string]string{"KEY": "value", "OTHER": "x"},
+		},
+		{
+			name:    "inline comment outside quotes",
+			content: "KEY=value # comment\nOTHER=value2\t# comment\nTHIRD=value#hash\n",
+			want:    map[string]string{"KEY": "value", "OTHER": "value2", "THIRD": "value#hash"},
+		},
+		{
+			name:    "hash inside quotes kept",
+			content: "KEY=\"value # kept\" # comment\nOTHER='x # y' # comment\n",
+			want:    map[string]string{"KEY": "value # kept", "OTHER": "x # y"},
+		},
+		{
+			name:    "duplicate empty later does not overwrite",
+			content: "KEY=first\nKEY=\nKEY2=\nKEY2=second\nKEY3=first\nKEY3=second\n",
+			want:    map[string]string{"KEY": "first", "KEY2": "second", "KEY3": "second"},
+		},
+		{
+			name:    "export tab and spaces",
+			content: "export\tKEY=value\nexport  OTHER=x\nexportKEY=no\n",
+			want:    map[string]string{"KEY": "value", "OTHER": "x", "exportKEY": "no"},
+		},
+		{
+			name:    "lines without equals or empty key skipped",
+			content: "NOEQUALS\n=value\nKEY=v\n\n# comment\n",
+			want:    map[string]string{"KEY": "v"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeEnv(t, tc.content)
+			got, err := readDotEnv(path)
+			if err != nil {
+				t.Fatalf("readDotEnv: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("readDotEnv = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadEnvWhitespaceTrimmed(t *testing.T) {
+	path := writeEnv(t, fileContent("R2_BUCKET_NAME"))
+	lookup := mapLookup(map[string]string{
+		"R2_ACCESS_KEY_ID":     "  env-access  ",
+		"R2_SECRET_ACCESS_KEY": "   ",
+		"R2_BUCKET_NAME":       "\tenv-bucket ",
+	})
+	cfg, err := LoadWithLookup(path, lookup)
+	if err != nil {
+		t.Fatalf("LoadWithLookup: %v", err)
+	}
+	if cfg.AccessKeyID != "env-access" {
+		t.Errorf("AccessKeyID = %q, want trimmed env value", cfg.AccessKeyID)
+	}
+	if cfg.SecretAccessKey != dummySecret {
+		t.Errorf("SecretAccessKey = %q, want file value (env whitespace only is unset)", cfg.SecretAccessKey)
+	}
+	if cfg.BucketName != "env-bucket" {
+		t.Errorf("BucketName = %q, want trimmed env value", cfg.BucketName)
+	}
+
+	missingPath := filepath.Join(t.TempDir(), "does-not-exist.env")
+	partial, err := LoadPartialWithLookup(missingPath, mapLookup(map[string]string{
+		"R2_ACCESS_KEY_ID": "   ",
+		"ACCOUNT_ID":       "  ",
+	}))
+	if err != nil {
+		t.Fatalf("LoadPartialWithLookup: %v", err)
+	}
+	if partial.AccessKeyID != "" || partial.AccountID != "" {
+		t.Errorf("whitespace-only env fields = %s, want empty", partial.String())
+	}
+	if len(partial.Missing()) != 4 {
+		t.Errorf("Missing() = %v, want all 4 keys", partial.Missing())
+	}
+}
+
+func TestReadDotEnvScannerErrorLineNumber(t *testing.T) {
+	content := "KEY=value\nLEAKME=" + strings.Repeat("a", 2*1024*1024) + "\n"
+	path := writeEnv(t, content)
+	_, err := readDotEnv(path)
+	if err == nil {
+		t.Fatal("readDotEnv with overlong line: want error, got nil")
+	}
+	if !strings.Contains(err.Error(), "line 2") {
+		t.Errorf("error %q does not name line 2", err.Error())
+	}
+	if strings.Contains(err.Error(), "LEAKME") {
+		t.Errorf("error leaks line content: %q", err.Error())
 	}
 }

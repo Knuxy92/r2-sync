@@ -305,22 +305,22 @@ func TestResolveShareHardRulesLocked(t *testing.T) {
 }
 
 func TestResolveShareUnknownRuleError(t *testing.T) {
-	f := &File{Share: &ShareSection{Exclude: map[string]bool{"bogusRule": false}}}
+	f := &File{Share: &ShareSection{Exclude: map[string]bool{"bogusrule": false}}}
 	_, err := ResolveShare(f)
 	if err == nil {
 		t.Fatal("ResolveShare unknown rule: want error, got nil")
 	}
-	if !strings.Contains(err.Error(), "bogusRule") {
-		t.Errorf("error %q does not name unknown rule %q", err.Error(), "bogusRule")
+	if !strings.Contains(err.Error(), "bogusrule") {
+		t.Errorf("error %q does not name unknown rule %q", err.Error(), "bogusrule")
 	}
 	// Deterministic: with several unknown rules, report the smallest name.
-	f = &File{Share: &ShareSection{Exclude: map[string]bool{"zzzUnknown": true, "aaaUnknown": true}}}
+	f = &File{Share: &ShareSection{Exclude: map[string]bool{"zzzUnknown": true, "aaaunknown": true}}}
 	_, err = ResolveShare(f)
 	if err == nil {
 		t.Fatal("ResolveShare unknown rules: want error, got nil")
 	}
-	if !strings.Contains(err.Error(), "aaaUnknown") {
-		t.Errorf("error %q does not name smallest unknown rule %q", err.Error(), "aaaUnknown")
+	if !strings.Contains(err.Error(), "aaaunknown") {
+		t.Errorf("error %q does not name smallest unknown rule %q", err.Error(), "aaaunknown")
 	}
 }
 
@@ -407,4 +407,141 @@ func TestLoadCustomAndShareTogether(t *testing.T) {
 	want["nodeModules"] = false
 	want["buildOutputs"] = false
 	assertShareExcluded(t, p, want)
+}
+
+func TestLoadTypoFieldError(t *testing.T) {
+	path := writeYAML(t, "custom:\n  - titl: Projects\n")
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("Load with typo field: want error, got nil")
+	}
+	if !strings.Contains(err.Error(), "titl") {
+		t.Errorf("error %q does not name typo field titl", err.Error())
+	}
+	if !strings.Contains(err.Error(), "config.yaml") {
+		t.Errorf("error %q does not name the config path", err.Error())
+	}
+}
+
+func TestResolveShareCaseInsensitiveRule(t *testing.T) {
+	f := &File{Share: &ShareSection{Exclude: map[string]bool{
+		"NodeModules": false,
+		"ENVFILES":    false,
+	}}}
+	p, err := ResolveShare(f)
+	if err != nil {
+		t.Fatalf("ResolveShare: %v", err)
+	}
+	if p.Excluded("nodeModules") {
+		t.Errorf("Excluded(nodeModules) = true, want false (NodeModules matched case-insensitively)")
+	}
+	if !p.Excluded("envFiles") {
+		t.Errorf("Excluded(envFiles) = false, want true (hard rule)")
+	}
+	_, err = ResolveShare(&File{Share: &ShareSection{Exclude: map[string]bool{"BogusRule": false}}})
+	if err == nil {
+		t.Fatal("ResolveShare unknown rule: want error, got nil")
+	}
+	if !strings.Contains(err.Error(), "bogusrule") {
+		t.Errorf("error %q does not use lowercased unknown name bogusrule", err.Error())
+	}
+}
+
+func TestResolveDotTitlesDisabled(t *testing.T) {
+	home := t.TempDir()
+	target := t.TempDir()
+	for _, title := range []string{".", ".."} {
+		f := &File{Custom: []Entry{makeEntry(title, "d", filepath.ToSlash(target), "")}}
+		resolved := Resolve(f, home, []string{"Skills", "Config"})
+		if len(resolved) != 1 || resolved[0].Root != nil {
+			t.Fatalf("title %q: resolved = %+v, want 1 disabled", title, resolved)
+		}
+		if want := "invalid title — cannot open"; resolved[0].DisabledReason != want {
+			t.Errorf("title %q: DisabledReason = %q, want %q", title, resolved[0].DisabledReason, want)
+		}
+	}
+}
+
+func TestResolvePathTargetFileNotDirectory(t *testing.T) {
+	home := t.TempDir()
+	filePath := filepath.Join(home, "file.txt")
+	if err := os.WriteFile(filePath, []byte("x"), 0600); err != nil {
+		t.Fatalf("write file fixture: %v", err)
+	}
+	f := &File{Custom: []Entry{makeEntry("Projects", "d", "~/file.txt", "")}}
+	resolved := Resolve(f, home, []string{"Skills", "Config"})
+	if len(resolved) != 1 || resolved[0].Root != nil {
+		t.Fatalf("resolved = %+v, want 1 disabled", resolved)
+	}
+	if want := "pathTarget is not a directory: ~/file.txt"; resolved[0].DisabledReason != want {
+		t.Errorf("DisabledReason = %q, want %q", resolved[0].DisabledReason, want)
+	}
+}
+
+func TestResolvePullPathFileDisabled(t *testing.T) {
+	home := t.TempDir()
+	target := filepath.Join(home, "src")
+	mustMkdir(t, target)
+	filePath := filepath.Join(home, "pullfile.txt")
+	if err := os.WriteFile(filePath, []byte("x"), 0600); err != nil {
+		t.Fatalf("write file fixture: %v", err)
+	}
+	f := &File{Custom: []Entry{makeEntry("Projects", "d", "~/src", "~/pullfile.txt")}}
+	resolved := Resolve(f, home, []string{"Skills", "Config"})
+	if len(resolved) != 1 || resolved[0].Root != nil {
+		t.Fatalf("resolved = %+v, want 1 disabled", resolved)
+	}
+	if want := "pullPath is not a directory: ~/pullfile.txt"; resolved[0].DisabledReason != want {
+		t.Errorf("DisabledReason = %q, want %q", resolved[0].DisabledReason, want)
+	}
+}
+
+func TestResolveTildeEscapeDisabled(t *testing.T) {
+	home := t.TempDir()
+	mustMkdir(t, filepath.Join(home, "src"))
+	absoluteOutside := t.TempDir()
+	f := &File{Custom: []Entry{
+		makeEntry("EscapeTarget", "d", "~/../outside-xyz", ""),
+		makeEntry("EscapePull", "d", "~/src", "~/../outside-pull"),
+		makeEntry("AbsoluteOutside", "d", filepath.ToSlash(absoluteOutside), ""),
+	}}
+	resolved := Resolve(f, home, []string{"Skills", "Config"})
+	if len(resolved) != 3 {
+		t.Fatalf("resolved = %+v, want 3", resolved)
+	}
+	if want := "path escapes home: ~/../outside-xyz"; resolved[0].DisabledReason != want {
+		t.Errorf("pathTarget escape: DisabledReason = %q, want %q", resolved[0].DisabledReason, want)
+	}
+	if resolved[0].Root != nil {
+		t.Errorf("pathTarget escape: Root = %+v, want nil", resolved[0].Root)
+	}
+	if want := "path escapes home: ~/../outside-pull"; resolved[1].DisabledReason != want {
+		t.Errorf("pullPath escape: DisabledReason = %q, want %q", resolved[1].DisabledReason, want)
+	}
+	if resolved[1].Root != nil {
+		t.Errorf("pullPath escape: Root = %+v, want nil", resolved[1].Root)
+	}
+	if resolved[2].Root == nil {
+		t.Errorf("absolute outside home: disabled (%q), want enabled (non-tilde not containment-checked)", resolved[2].DisabledReason)
+	}
+}
+
+func TestResolveSeenReservedOnlyAfterEnabled(t *testing.T) {
+	home := t.TempDir()
+	target := filepath.Join(home, "src")
+	mustMkdir(t, target)
+	f := &File{Custom: []Entry{
+		makeEntry("Projects", "first", "", ""),
+		makeEntry("Projects", "second", "~/src", ""),
+	}}
+	resolved := Resolve(f, home, []string{"Skills", "Config"})
+	if len(resolved) != 2 {
+		t.Fatalf("resolved = %+v, want 2", resolved)
+	}
+	if want := "PathTarget not set — cannot open"; resolved[0].DisabledReason != want {
+		t.Errorf("first DisabledReason = %q, want %q", resolved[0].DisabledReason, want)
+	}
+	if resolved[1].Root == nil {
+		t.Errorf("second entry disabled (%q), want enabled (first disabled entry must not reserve the title)", resolved[1].DisabledReason)
+	}
 }

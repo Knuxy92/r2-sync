@@ -208,3 +208,83 @@ func TestValidateValue(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteEnvFilePreservesUnknownKeys(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	existing := "# a comment\n" +
+		"R2_ACCESS_KEY_ID=old-access\n" +
+		"UNKNOWN1=one\n" +
+		"R2_BUCKET_NAME=old-bucket\n" +
+		"\n" +
+		"UNKNOWN2=two # trailing comment\n" +
+		"export UNKNOWN3=three\n"
+	if err := os.WriteFile(path, []byte(existing), 0600); err != nil {
+		t.Fatalf("write existing env: %v", err)
+	}
+	values := map[string]string{
+		KeyAccessKeyID:     "  " + dummyAccess + "  ",
+		KeySecretAccessKey: dummySecret,
+		KeyBucketName:      dummyBucket,
+		KeyAccountID:       dummyAccount,
+	}
+	if err := WriteEnvFile(path, values); err != nil {
+		t.Fatalf("WriteEnvFile: %v", err)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read written env: %v", err)
+	}
+	want := "R2_ACCESS_KEY_ID=" + dummyAccess + "\n" +
+		"R2_SECRET_ACCESS_KEY=" + dummySecret + "\n" +
+		"R2_BUCKET_NAME=" + dummyBucket + "\n" +
+		"ACCOUNT_ID=" + dummyAccount + "\n" +
+		"UNKNOWN1=one\n" +
+		"UNKNOWN2=two\n" +
+		"UNKNOWN3=three\n"
+	if string(content) != want {
+		t.Errorf("written content = %q, want %q", string(content), want)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != ".env" {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Errorf("dir entries = %v, want only .env (no temp leftovers)", names)
+	}
+}
+
+func TestWriteEnvFileEmptyMapNoExistingFileErrors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
+	err := WriteEnvFile(path, map[string]string{})
+	if err == nil {
+		t.Fatal("WriteEnvFile with empty map and no existing file: want error, got nil")
+	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Errorf("file exists after rejected write (stat err = %v)", statErr)
+	}
+}
+
+func TestWriteEnvFileValidatesValues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
+	values := map[string]string{
+		KeyAccessKeyID:     dummyAccess,
+		KeySecretAccessKey: dummySecret,
+		KeyBucketName:      "ab",
+		KeyAccountID:       dummyAccount,
+	}
+	err := WriteEnvFile(path, values)
+	if err == nil {
+		t.Fatal("WriteEnvFile with invalid bucket: want error, got nil")
+	}
+	if want := "R2_BUCKET_NAME: must be 3-63 characters"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Errorf("file exists after rejected write (stat err = %v)", statErr)
+	}
+}

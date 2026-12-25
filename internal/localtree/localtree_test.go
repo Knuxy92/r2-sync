@@ -1,7 +1,9 @@
 package localtree
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -200,5 +202,180 @@ func TestScanRootsForHomeWiring(t *testing.T) {
 	cfg := scanOK(t, roots[1])
 	if got, want := relPaths(cfg), []string{"AGENTS.md", "opencode.jsonc"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("config RelPaths = %v, want %v", got, want)
+	}
+}
+
+func TestScanExcludesEnvGitAnyCase(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "keep.txt", "abc")
+	writeFile(t, root, ".ENV", "SECRET=1")
+	writeFile(t, root, "sub/.Env", "SECRET=2")
+	writeFile(t, root, ".Git/config", "gitconfig")
+	writeFile(t, root, "sub/.gIt/nested.txt", "nested")
+	writeFile(t, root, "sub/keep.txt", "")
+
+	entries := scanOK(t, config.Root{LocalPath: root})
+	if got, want := relPaths(entries), []string{"keep.txt", "sub/keep.txt"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("RelPaths = %v, want %v", got, want)
+	}
+}
+
+func TestScanSymlinkRoot(t *testing.T) {
+	real := t.TempDir()
+	writeFile(t, real, "a.txt", "abc")
+	writeFile(t, real, "sub/b.txt", "")
+	linkPath := filepath.Join(t.TempDir(), "linkroot")
+	if err := os.Symlink(real, linkPath); err != nil {
+		t.Skipf("cannot create symlink root: %v", err)
+	}
+	entries := scanOK(t, config.Root{LocalPath: linkPath})
+	if got, want := relPaths(entries), []string{"a.txt", "sub/b.txt"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("RelPaths = %v, want %v (scanning through symlinked root)", got, want)
+	}
+}
+
+func TestScanDanglingSymlinkPartialScanError(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "keep.txt", "abc")
+	if err := os.Symlink(filepath.Join(root, "missing-target-xyz"), filepath.Join(root, "bad.txt")); err != nil {
+		t.Skipf("cannot create dangling symlink: %v", err)
+	}
+	entries, err := Scan(config.Root{LocalPath: root})
+	if err == nil {
+		t.Fatal("Scan with dangling symlink: want ScanError, got nil")
+	}
+	var scanErr *ScanError
+	if !errors.As(err, &scanErr) {
+		t.Fatalf("error %T %q is not a *ScanError", err, err.Error())
+	}
+	if want := []string{"bad.txt"}; !reflect.DeepEqual(scanErr.Paths, want) {
+		t.Errorf("ScanError.Paths = %v, want %v", scanErr.Paths, want)
+	}
+	if got, want := relPaths(entries), []string{"keep.txt"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("partial RelPaths = %v, want %v", got, want)
+	}
+	if !strings.Contains(err.Error(), "bad.txt") {
+		t.Errorf("ScanError message %q does not name the unreadable path", err.Error())
+	}
+}
+
+func TestScanRootGitDirectoryError(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, ".git/config", "gitconfig")
+	gitRoot := filepath.Join(root, ".git")
+	entries, err := Scan(config.Root{LocalPath: gitRoot})
+	if err == nil {
+		t.Fatal("Scan of .git root: want error, got nil")
+	}
+	if !strings.Contains(err.Error(), "root is a .git directory") {
+		t.Errorf("error = %q, want it to say root is a .git directory", err.Error())
+	}
+	var scanErr *ScanError
+	if errors.As(err, &scanErr) {
+		t.Errorf("error %q is a *ScanError, want a plain fatal error", err.Error())
+	}
+	if len(entries) != 0 {
+		t.Errorf("entries = %v, want none for a fatal root error", entries)
+	}
+}
+
+func TestHashFileKnownVector(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "abc.txt")
+	if err := os.WriteFile(path, []byte("abc"), 0644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	sha, size, err := HashFile(path)
+	if err != nil {
+		t.Fatalf("HashFile: %v", err)
+	}
+	if sha != abcSHA256 || size != 3 {
+		t.Errorf("HashFile = (%q, %d), want (%q, 3)", sha, size, abcSHA256)
+	}
+}
+
+func TestHashCheckedDetectsChange(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "abc.txt")
+	if err := os.WriteFile(path, []byte("abc"), 0644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat fixture: %v", err)
+	}
+	if _, err := hashChecked(path, "abc.txt", info.Size(), info.ModTime()); err != nil {
+		t.Fatalf("hashChecked with matching snapshot: %v", err)
+	}
+	if _, err := hashChecked(path, "abc.txt", info.Size()+1, info.ModTime()); err == nil {
+		t.Fatal("hashChecked with mismatched before-size: want change error, got nil")
+	}
+}
+
+func TestScanIncludeEnvAnyCaseSkipped(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "AGENTS.md", "abc")
+	writeFile(t, root, ".ENV", "SECRET=1")
+
+	entries := scanOK(t, config.Root{
+		LocalPath: root,
+		Include:   []string{".ENV", "AGENTS.md"},
+	})
+	if got, want := relPaths(entries), []string{"AGENTS.md"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("RelPaths = %v, want %v (.ENV in include list skipped any-case)", got, want)
+	}
+}
+
+// TestScanJunctionRootWindows covers a Windows junction root, which
+// filepath.EvalSymlinks does not resolve (unlike a symbolic link). It
+// skips on platforms or setups where creating a junction fails.
+func TestScanJunctionRootWindows(t *testing.T) {
+	real := t.TempDir()
+	writeFile(t, real, "a.txt", "abc")
+	writeFile(t, real, "sub/b.txt", "")
+	linkPath := filepath.Join(t.TempDir(), "jroot")
+	out, err := exec.Command("cmd", "/c", "mklink", "/J", linkPath, real).CombinedOutput()
+	if err != nil {
+		t.Skipf("cannot create junction root: %v: %s", err, out)
+	}
+	entries := scanOK(t, config.Root{LocalPath: linkPath})
+	if got, want := relPaths(entries), []string{"a.txt", "sub/b.txt"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("RelPaths = %v, want %v (scanning through junction root)", got, want)
+	}
+}
+
+// TestScanDanglingJunctionPartialScanErrorWindows is the Windows-runnable
+// counterpart of the dangling-symlink test: a junction whose target was
+// removed is a per-path error and yields partial entries plus a
+// *ScanError. It skips where junctions cannot be created.
+func TestScanDanglingJunctionPartialScanErrorWindows(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "keep.txt", "abc")
+	target := filepath.Join(t.TempDir(), "gone")
+	mustMkdirForJunction := func(p string) {
+		if err := os.MkdirAll(p, 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+	}
+	mustMkdirForJunction(target)
+	linkPath := filepath.Join(root, "bad.txt")
+	out, err := exec.Command("cmd", "/c", "mklink", "/J", linkPath, target).CombinedOutput()
+	if err != nil {
+		t.Skipf("cannot create junction: %v: %s", err, out)
+	}
+	if err := os.RemoveAll(target); err != nil {
+		t.Fatalf("remove junction target: %v", err)
+	}
+	entries, err := Scan(config.Root{LocalPath: root})
+	if err == nil {
+		t.Fatal("Scan with dangling junction: want ScanError, got nil")
+	}
+	var scanErr *ScanError
+	if !errors.As(err, &scanErr) {
+		t.Fatalf("error %T %q is not a *ScanError", err, err.Error())
+	}
+	if want := []string{"bad.txt"}; !reflect.DeepEqual(scanErr.Paths, want) {
+		t.Errorf("ScanError.Paths = %v, want %v", scanErr.Paths, want)
+	}
+	if got, want := relPaths(entries), []string{"keep.txt"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("partial RelPaths = %v, want %v", got, want)
 	}
 }
