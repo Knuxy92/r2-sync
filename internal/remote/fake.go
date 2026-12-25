@@ -97,14 +97,14 @@ func (f *Fake) Put(ctx context.Context, key string, body io.Reader, size int64) 
 	return nil
 }
 
-// PresignGet returns a deterministic fake URL for key. A non-positive
-// expiry is an error.
+// PresignGet returns a deterministic fake URL for key. Expiry must be
+// between 1 second and 7 days, matching the R2 adapter.
 func (f *Fake) PresignGet(ctx context.Context, key string, expiry time.Duration) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if expiry <= 0 {
-		return "", fmt.Errorf("remote: presign get %q: expiry must be positive", key)
+	if expiry < time.Second || expiry > 7*24*time.Hour {
+		return "", fmt.Errorf("remote: presign get %q: expiry %s out of range (must be >= %s and <= %s)", key, expiry, time.Second, 7*24*time.Hour)
 	}
 	return fmt.Sprintf("fake://presigned/%s?expiry=%s", key, expiry.String()), nil
 }

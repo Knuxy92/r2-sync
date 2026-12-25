@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/minio/minio-go/v7"
+
 	"r2-sync/internal/config"
 )
 
@@ -337,5 +339,73 @@ func TestR2PresignGetOfflineDummyConfig(t *testing.T) {
 		if !strings.Contains(u, want) {
 			t.Fatalf("presigned URL %q missing %q", u, want)
 		}
+	}
+}
+
+func TestIsNotExistNarrowMapping(t *testing.T) {
+	cases := []struct {
+		name string
+		resp minio.ErrorResponse
+		want bool
+	}{
+		{"NoSuchKey 404 maps", minio.ErrorResponse{Code: minio.NoSuchKey, StatusCode: 404}, true},
+		{"bare 404 maps", minio.ErrorResponse{Code: "", StatusCode: 404}, true},
+		{"NoSuchBucket 404 does not map", minio.ErrorResponse{Code: minio.NoSuchBucket, StatusCode: 404}, false},
+		{"AccessDenied 403 does not map", minio.ErrorResponse{Code: "AccessDenied", StatusCode: 403}, false},
+		{"bare 403 does not map", minio.ErrorResponse{Code: "", StatusCode: 403}, false},
+		{"other error does not map", minio.ErrorResponse{Code: "InternalError", StatusCode: 500}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isNotExist(tc.resp); got != tc.want {
+				t.Errorf("isNotExist(%+v) = %v, want %v", tc.resp, got, tc.want)
+			}
+		})
+	}
+	if isNotExist(fmt.Errorf("plain unrelated error")) {
+		t.Errorf("isNotExist(plain error) = true, want false")
+	}
+}
+
+func TestR2PresignGetRejectsOutOfRangeExpiry(t *testing.T) {
+	cfg := &config.Config{
+		AccessKeyID:     "dummy-access-key-id",
+		SecretAccessKey: "dummy-secret-access-key",
+		BucketName:      "dummy-bucket",
+		AccountID:       "0123456789abcdef0123456789abcdef",
+	}
+	r, err := NewR2(cfg)
+	if err != nil {
+		t.Fatalf("NewR2(dummy): %v", err)
+	}
+	for _, exp := range []time.Duration{0, 500 * time.Millisecond, 7*24*time.Hour + time.Second, 8 * 24 * time.Hour} {
+		if _, err := r.PresignGet(context.Background(), "Share/x/file.txt", exp); err == nil {
+			t.Errorf("PresignGet(expiry=%s) succeeded, want range error", exp)
+		}
+	}
+}
+
+type errReadCloser struct{ err error }
+
+func (e *errReadCloser) Read([]byte) (int, error) { return 0, e.err }
+func (e *errReadCloser) Close() error             { return nil }
+
+func TestNotExistReadCloserMapsReadError(t *testing.T) {
+	rc := &notExistReadCloser{
+		rc:  &errReadCloser{err: minio.ErrorResponse{Code: minio.NoSuchKey, StatusCode: 404}},
+		key: "Skills/manifest.json",
+	}
+	defer rc.Close()
+	if _, err := rc.Read(make([]byte, 8)); !errors.Is(err, ErrNotExist) {
+		t.Errorf("Read err = %v, want errors.Is ErrNotExist", err)
+	}
+
+	other := &notExistReadCloser{
+		rc:  &errReadCloser{err: minio.ErrorResponse{Code: minio.NoSuchBucket, StatusCode: 404}},
+		key: "Skills/manifest.json",
+	}
+	defer other.Close()
+	if _, err := other.Read(make([]byte, 8)); errors.Is(err, ErrNotExist) {
+		t.Errorf("Read NoSuchBucket err = %v, want NOT ErrNotExist", err)
 	}
 }

@@ -83,7 +83,10 @@ func (s *Service) Share(ctx context.Context, path string, expiry time.Duration, 
 	}
 	base := filepath.Base(abs)
 
-	if rule, excluded := excludedRule(s.Policy, base); excluded {
+	// Every component of the shared path is checked, including the shared
+	// root itself (final component): components under home are checked
+	// relative to home; outside home every component except the volume.
+	if rule, excluded := excludedRule(s.Policy, strings.Join(sharedPathComponents(abs), "/")); excluded {
 		return Result{}, fmt.Errorf("share: %q is excluded by rule %q", path, rule)
 	}
 
@@ -118,17 +121,24 @@ func (s *Service) shareFile(ctx context.Context, presigner remote.Presigner, ori
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	if err := s.Remote.Put(ctx, key, f, info.Size()); err != nil {
+	counter := &countingReader{r: ctxReader{ctx: ctx, r: f}}
+	if err := s.Remote.Put(ctx, key, counter, info.Size()); err != nil {
 		return Result{}, fmt.Errorf("share: put %q: %w", key, err)
+	}
+	if counter.n != info.Size() {
+		s.cleanupObject(ctx, key)
+		return Result{}, fmt.Errorf("share: put %q uploaded %d bytes, want %d", key, counter.n, info.Size())
 	}
 	if onProgress != nil {
 		onProgress(ProgressEvent{RelPath: base, Done: 1, Total: 1})
 	}
 	if err := ctx.Err(); err != nil {
+		s.cleanupObject(ctx, key)
 		return Result{}, err
 	}
 	url, err := presigner.PresignGet(ctx, key, expiry)
 	if err != nil {
+		s.cleanupObject(ctx, key)
 		return Result{}, fmt.Errorf("share: presign %q: %w", key, err)
 	}
 	return Result{
@@ -137,7 +147,7 @@ func (s *Service) shareFile(ctx context.Context, presigner remote.Presigner, ori
 		URL:       url,
 		ExpiresAt: time.Now().UTC().Add(expiry),
 		Files:     1,
-		Bytes:     info.Size(),
+		Bytes:     counter.n,
 		Skipped:   []string{},
 	}, nil
 }
@@ -178,10 +188,12 @@ func (s *Service) shareFolder(ctx context.Context, presigner remote.Presigner, o
 		return Result{}, fmt.Errorf("share: put %q: %w", key, err)
 	}
 	if err := ctx.Err(); err != nil {
+		s.cleanupObject(ctx, key)
 		return Result{}, err
 	}
 	url, err := presigner.PresignGet(ctx, key, expiry)
 	if err != nil {
+		s.cleanupObject(ctx, key)
 		return Result{}, fmt.Errorf("share: presign %q: %w", key, err)
 	}
 	return Result{
@@ -266,7 +278,7 @@ func zipFolder(ctx context.Context, tmpPath, folderName string, files []shareFil
 			out.Close()
 			return 0, err
 		}
-		if err := zipOne(zw, folderName+"/"+f.rel, f); err != nil {
+		if err := zipOne(ctx, zw, folderName+"/"+f.rel, f); err != nil {
 			zw.Close()
 			out.Close()
 			return 0, err
@@ -294,18 +306,21 @@ func zipFolder(ctx context.Context, tmpPath, folderName string, files []shareFil
 	return st.Size(), nil
 }
 
-func zipOne(zw *zip.Writer, entryName string, f shareFile) error {
+func zipOne(ctx context.Context, zw *zip.Writer, entryName string, f shareFile) error {
 	in, err := os.Open(f.full)
 	if err != nil {
 		return fmt.Errorf("share: read %q: %w", f.rel, err)
 	}
 	defer in.Close()
+	// Zip entries are slash-separated; a backslash in a file name (e.g.
+	// from a Windows path) is replaced so it cannot forge a directory.
+	entryName = strings.ReplaceAll(entryName, "\\", "_")
 	hdr := &zip.FileHeader{Name: entryName, Method: zip.Deflate, Modified: f.mod}
 	w, err := zw.CreateHeader(hdr)
 	if err != nil {
 		return fmt.Errorf("share: zip %q: %w", f.rel, err)
 	}
-	if _, err := io.Copy(w, in); err != nil {
+	if _, err := io.Copy(w, ctxReader{ctx: ctx, r: in}); err != nil {
 		return fmt.Errorf("share: read %q: %w", f.rel, err)
 	}
 	return nil
@@ -317,6 +332,66 @@ func randomID() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b[:]), nil
+}
+
+// sharedPathComponents returns the path components to exclude-check: the
+// components under home when abs is inside home, otherwise every component
+// except the volume.
+func sharedPathComponents(abs string) []string {
+	check := abs
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if rel, err := filepath.Rel(home, abs); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			check = rel
+		}
+	}
+	check = strings.TrimPrefix(check, filepath.VolumeName(check))
+	parts := strings.FieldsFunc(check, func(r rune) bool {
+		return r == rune(filepath.Separator) || r == '/'
+	})
+	out := parts[:0]
+	for _, p := range parts {
+		if p != "." {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// countingReader counts bytes actually read through it.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// ctxReader aborts a stream copy when ctx is cancelled, checked per chunk.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (cr ctxReader) Read(p []byte) (int, error) {
+	if err := cr.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return cr.r.Read(p)
+}
+
+// cleanupObject best-effort deletes a just-put object when the share
+// cannot complete (presign failure, cancellation, byte mismatch).
+func (s *Service) cleanupObject(ctx context.Context, key string) {
+	deleter, ok := s.Remote.(remote.Deleter)
+	if !ok {
+		return
+	}
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	_ = deleter.Delete(dctx, key)
 }
 
 var buildOutputs = map[string]bool{
@@ -332,9 +407,17 @@ var osJunk = map[string]bool{
 }
 
 // excludedRule reports the first rule that excludes any component of the
-// slash-separated relpath. envFiles and secretKeys are hard rules: they
-// apply regardless of the policy map.
+// slash-separated relpath. Name comparisons are case-insensitive.
+// envFiles and secretKeys are hard rules: they apply regardless of the
+// policy map. An empty policy map turns every other rule on; a non-empty
+// map keeps the previous behavior (absent rules are off).
 func excludedRule(policy customcfg.SharePolicy, relSlash string) (string, bool) {
+	ruleOn := func(rule string) bool {
+		if len(policy.Exclude) == 0 {
+			return true
+		}
+		return policy.Excluded(rule)
+	}
 	for _, comp := range strings.Split(relSlash, "/") {
 		if comp == "" || comp == "." {
 			continue
@@ -345,22 +428,22 @@ func excludedRule(policy customcfg.SharePolicy, relSlash string) (string, bool) 
 		if isSecretKey(comp) {
 			return "secretKeys", true
 		}
-		if policy.Excluded("vcs") && isVCS(comp) {
+		if ruleOn("vcs") && isVCS(comp) {
 			return "vcs", true
 		}
-		if policy.Excluded("nodeModules") && comp == "node_modules" {
+		if ruleOn("nodeModules") && strings.EqualFold(comp, "node_modules") {
 			return "nodeModules", true
 		}
-		if policy.Excluded("buildOutputs") && buildOutputs[comp] {
+		if ruleOn("buildOutputs") && buildOutputs[strings.ToLower(comp)] {
 			return "buildOutputs", true
 		}
-		if policy.Excluded("pythonCache") && isPythonCache(comp) {
+		if ruleOn("pythonCache") && isPythonCache(comp) {
 			return "pythonCache", true
 		}
-		if policy.Excluded("osJunk") && osJunk[strings.ToLower(comp)] {
+		if ruleOn("osJunk") && osJunk[strings.ToLower(comp)] {
 			return "osJunk", true
 		}
-		if policy.Excluded("logsTemp") && isLogsTemp(comp) {
+		if ruleOn("logsTemp") && isLogsTemp(comp) {
 			return "logsTemp", true
 		}
 	}
@@ -368,23 +451,33 @@ func excludedRule(policy customcfg.SharePolicy, relSlash string) (string, bool) 
 }
 
 func isEnvName(comp string) bool {
-	return comp == ".env" || strings.HasPrefix(comp, ".env.")
+	if strings.EqualFold(comp, ".env") {
+		return true
+	}
+	return len(comp) >= 5 && strings.EqualFold(comp[:5], ".env.")
 }
 
 func isSecretKey(comp string) bool {
-	switch strings.ToLower(path.Ext(comp)) {
-	case ".pem", ".key":
-		return true
+	lower := strings.ToLower(comp)
+	for _, prefix := range []string{"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	for _, seg := range []string{".pem", ".key", ".p12", ".pfx", ".p8"} {
+		if strings.Contains(lower, seg) {
+			return true
+		}
 	}
 	return false
 }
 
 func isVCS(comp string) bool {
-	return comp == ".git" || comp == ".svn" || comp == ".hg"
+	return strings.EqualFold(comp, ".git") || strings.EqualFold(comp, ".svn") || strings.EqualFold(comp, ".hg")
 }
 
 func isPythonCache(comp string) bool {
-	if pythonCacheDirs[comp] {
+	if pythonCacheDirs[strings.ToLower(comp)] {
 		return true
 	}
 	switch strings.ToLower(path.Ext(comp)) {

@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -82,23 +83,15 @@ type Result struct {
 	FailedPaths []string
 }
 
-// ProgressAction identifies which operation a ProgressEvent belongs to.
-type ProgressAction string
-
-const (
-	ProgressPush ProgressAction = "push"
-	ProgressPull ProgressAction = "pull"
-)
-
-// ProgressEvent reports the outcome of one actionable file. Done and
-// Failed are cumulative up to and including this event; Total is the number
-// of actionable files computed at the start of the operation. Err is nil
-// on success and holds that file's error (paths/keys only, never secrets)
-// on failure. In the parallel WithProgress modes events may complete in
-// any order across files (Done/Failed cumulative counts, not file order,
-// are the contract); callbacks are never invoked concurrently.
+// ProgressEvent reports the outcome of one actionable file. Done,
+// Failed and Total are cumulative values as of the moment the event was
+// snapshotted under the progress lock; Total is the number of actionable
+// files computed at the start of the operation. Err is nil on success and
+// holds that file's error (paths/keys only, never secrets) on failure. In
+// the parallel WithProgress modes events may complete in any order across
+// files, so event order by Done is not guaranteed (the cumulative counts
+// are the contract).
 type ProgressEvent struct {
-	Action  ProgressAction
 	RelPath string
 	Done    int
 	Total   int
@@ -133,6 +126,14 @@ func manifestKey(prefix string) string {
 	return normalizePrefix(prefix) + "manifest.json"
 }
 
+// ManifestKey returns the remote key of the manifest for prefix.
+func ManifestKey(prefix string) string {
+	return manifestKey(prefix)
+}
+
+// maxManifestSize caps a manifest read (64 MiB).
+const maxManifestSize = 64 << 20
+
 func objectsPrefix(prefix string) string {
 	return normalizePrefix(prefix) + "objects/"
 }
@@ -164,13 +165,22 @@ func (s *Syncer) LoadManifest(ctx context.Context, prefix string) (*Manifest, er
 		return nil, fmt.Errorf("sync: get manifest %q: %w", key, err)
 	}
 	defer rc.Close()
-	data, err := io.ReadAll(rc)
+	data, err := io.ReadAll(io.LimitReader(rc, maxManifestSize+1))
 	if err != nil {
+		if errors.Is(err, remote.ErrNotExist) {
+			return &Manifest{Version: manifestVersion, Files: []ManifestEntry{}}, nil
+		}
 		return nil, fmt.Errorf("sync: read manifest %q: %w", key, err)
+	}
+	if len(data) > maxManifestSize {
+		return nil, fmt.Errorf("sync: manifest %q exceeds %d bytes", key, maxManifestSize)
 	}
 	var m Manifest
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf("sync: decode manifest %q: %w", key, err)
+	}
+	if err := validateManifest(&m); err != nil {
+		return nil, err
 	}
 	if m.Files == nil {
 		m.Files = []ManifestEntry{}
@@ -179,21 +189,92 @@ func (s *Syncer) LoadManifest(ctx context.Context, prefix string) (*Manifest, er
 	return &m, nil
 }
 
-func (s *Syncer) objectHashes(ctx context.Context, prefix string) (map[string]bool, error) {
+// validateManifest rejects a manifest that could point outside the sync
+// root (absolute/parent-traversing/duplicate paths) or carry a malformed
+// SHA-256. Errors name only the path and entry index, never entry values.
+// SHA-256 values are normalized to lowercase.
+func validateManifest(m *Manifest) error {
+	if m.Version != manifestVersion {
+		return fmt.Errorf("sync: manifest version %d unsupported (want %d)", m.Version, manifestVersion)
+	}
+	seen := make(map[string]bool, len(m.Files))
+	for i := range m.Files {
+		e := &m.Files[i]
+		if err := validateManifestPath(e.Path); err != nil {
+			return fmt.Errorf("sync: manifest entry %d (%q): %w", i, e.Path, err)
+		}
+		if seen[e.Path] {
+			return fmt.Errorf("sync: manifest entry %d (%q): duplicate path", i, e.Path)
+		}
+		seen[e.Path] = true
+		if e.Size < 0 {
+			return fmt.Errorf("sync: manifest entry %d (%q): negative size", i, e.Path)
+		}
+		sha, err := normalizeSHA256(e.SHA256)
+		if err != nil {
+			return fmt.Errorf("sync: manifest entry %d (%q): invalid sha256", i, e.Path)
+		}
+		e.SHA256 = sha
+	}
+	return nil
+}
+
+func validateManifestPath(p string) error {
+	if p == "" {
+		return fmt.Errorf("empty path")
+	}
+	if strings.Contains(p, "\\") {
+		return fmt.Errorf("path contains backslash")
+	}
+	if strings.HasPrefix(p, "/") || filepath.VolumeName(p) != "" || (len(p) >= 2 && p[1] == ':' && isASCIILetter(p[0])) {
+		return fmt.Errorf("absolute path")
+	}
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return fmt.Errorf("path contains parent segment")
+		}
+	}
+	return nil
+}
+
+func isASCIILetter(b byte) bool {
+	return ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z')
+}
+
+func normalizeSHA256(s string) (string, error) {
+	if len(s) != 64 {
+		return "", fmt.Errorf("invalid sha256 length")
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
+			return "", fmt.Errorf("invalid sha256")
+		}
+	}
+	return strings.ToLower(s), nil
+}
+
+func (s *Syncer) objectHashes(ctx context.Context, prefix string) (map[string]int64, error) {
 	objPrefix := objectsPrefix(prefix)
 	objs, err := s.Remote.List(ctx, objPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("sync: list objects %q: %w", objPrefix, err)
 	}
-	present := make(map[string]bool, len(objs))
+	present := make(map[string]int64, len(objs))
 	for _, o := range objs {
 		h := strings.TrimPrefix(o.Key, objPrefix)
 		if h == "" || strings.Contains(h, "/") {
 			continue
 		}
-		present[h] = true
+		present[strings.ToLower(h)] = o.Size
 	}
 	return present, nil
+}
+
+// objectPresent reports whether sha is listed with exactly size bytes.
+func objectPresent(present map[string]int64, sha string, size int64) bool {
+	sz, ok := present[strings.ToLower(sha)]
+	return ok && sz == size
 }
 
 // Diff loads the manifest and the remote object listing for root, then
@@ -248,7 +329,8 @@ func (s *Syncer) Diff(ctx context.Context, root config.Root, local []localtree.E
 		if hasRemote {
 			e.RemoteSHA256 = me.SHA256
 			e.RemoteSize = me.Size
-			e.RemoteObjectMissing = !present[me.SHA256]
+			_, listed := present[me.SHA256]
+			e.RemoteObjectMissing = !listed
 		}
 		switch {
 		case hasLocal && hasRemote:
@@ -267,42 +349,100 @@ func (s *Syncer) Diff(ctx context.Context, root config.Root, local []localtree.E
 	return Plan{Root: root, Entries: entries}, nil
 }
 
+// isPushActionable reports whether Push must (re)upload this entry: a
+// local-only or differing file, or a synced file whose remote object is
+// missing (repaired by re-uploading the local copy).
+func isPushActionable(e PlanEntry) bool {
+	return e.Status == StatusLocalOnly || e.Status == StatusDiffers ||
+		(e.Status == StatusSynced && e.RemoteObjectMissing)
+}
+
+// buildManifestFiles assembles the new manifest from the full plan. A
+// failed local-only entry is omitted; a failed or unselected differs or
+// synced-missing entry keeps its previous remote SHA-256/size.
+func buildManifestFiles(plan Plan, only map[string]bool, failed func(string) bool) []ManifestEntry {
+	files := make([]ManifestEntry, 0, len(plan.Entries))
+	for _, e := range plan.Entries {
+		unselected := only != nil && !only[e.RelPath]
+		switch {
+		case e.Status == StatusRemoteOnly:
+			files = append(files, ManifestEntry{Path: e.RelPath, SHA256: e.RemoteSHA256, Size: e.RemoteSize})
+		case e.Status == StatusLocalOnly && (failed(e.RelPath) || unselected):
+			continue
+		case (e.Status == StatusDiffers || (e.Status == StatusSynced && e.RemoteObjectMissing)) && (failed(e.RelPath) || unselected):
+			files = append(files, ManifestEntry{Path: e.RelPath, SHA256: e.RemoteSHA256, Size: e.RemoteSize})
+		default:
+			files = append(files, ManifestEntry{Path: e.RelPath, SHA256: e.LocalSHA256, Size: e.LocalSize})
+		}
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	return files
+}
+
+// writeManifest re-reads the current manifest and merges files over it by
+// path (entries absent from this round are preserved), then writes the
+// union. A missing current manifest counts as empty; any other re-read
+// error aborts without writing. Residual race: another writer can still
+// write between this re-read and the Put below; accepted for a
+// single-user tool.
+func (s *Syncer) writeManifest(ctx context.Context, prefix string, files []ManifestEntry) error {
+	current, err := s.LoadManifest(ctx, prefix)
+	if err != nil {
+		return err
+	}
+	merged := make(map[string]ManifestEntry, len(current.Files)+len(files))
+	for _, f := range current.Files {
+		merged[f.Path] = f
+	}
+	for _, f := range files {
+		merged[f.Path] = f
+	}
+	out := make([]ManifestEntry, 0, len(merged))
+	for _, f := range merged {
+		out = append(out, f)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	data, err := json.Marshal(Manifest{Version: manifestVersion, Files: out})
+	if err != nil {
+		return fmt.Errorf("sync: encode manifest: %w", err)
+	}
+	key := manifestKey(prefix)
+	if err := s.Remote.Put(ctx, key, bytes.NewReader(data), int64(len(data))); err != nil {
+		return fmt.Errorf("sync: write manifest %q: %w", key, err)
+	}
+	return nil
+}
+
 // Push uploads the content of every local-only and differing entry whose
-// object is not already present remotely, then writes a new manifest
-// holding all local entries plus any remote-only entries unchanged. The
-// manifest is written last; if a preserved remote-only object's content is
-// missing, Push errors and the old manifest is left untouched. Push aborts
-// on the first per-file error.
+// object is not already present remotely, plus synced entries whose
+// remote object is missing, then writes a new manifest holding all local
+// entries plus any remote-only entries unchanged. The manifest is written
+// last; if a preserved remote-only object's content is missing, Push
+// errors and the old manifest is left untouched. Push aborts on the first
+// per-file error.
 func (s *Syncer) Push(ctx context.Context, plan Plan) (Result, error) {
 	return s.push(ctx, plan, nil, nil, false)
 }
 
-// PushWithProgress is Push with per-file progress events and
-// continue-on-error: a file that fails to upload is recorded in
-// Result.Failed/FailedPaths and processing continues with the next file.
-// On completion of every file it returns the full Result and a nil error
-// even when Failed > 0. Fatal conditions (missing remote-only object,
-// manifest write failure, context cancellation) still return an error and
-// leave the old manifest untouched. The new manifest never claims a failed
-// file is synced: failed local-only entries are omitted and failed differs
-// entries keep their previous remote SHA-256/size.
-func (s *Syncer) PushWithProgress(ctx context.Context, plan Plan, onProgress func(ProgressEvent)) (Result, error) {
-	return s.push(ctx, plan, nil, onProgress, true)
-}
-
-// PushWithProgressSubset is PushWithProgress over a selected subset of a
-// full plan: only actionable entries whose RelPath is in only (non-nil)
-// are uploaded and reported (Total counts just those). The manifest is
-// always built from the full plan, never from the subset, so unselected
-// synced and remote-only entries are preserved, unselected differs keeps
-// its previous remote SHA-256/size, and unselected local-only stays out
-// (still local-only next round). A nil only behaves exactly like
-// PushWithProgress.
+// PushWithProgressSubset is the parallel continue-on-error Push with
+// per-file progress events over a selected subset of a full plan: only
+// actionable entries whose RelPath is in only (non-nil) are uploaded and
+// reported (Total counts just those). The manifest is always built from
+// the full plan, never from the subset, so unselected synced and
+// remote-only entries are preserved, unselected differs keeps its
+// previous remote SHA-256/size, and unselected local-only stays out
+// (still local-only next round). A nil only selects every actionable
+// entry. A file that fails is recorded in Result.Failed/FailedPaths and
+// processing continues; fatal conditions (missing remote-only object,
+// manifest write failure, cancellation) still return an error and leave
+// the old manifest untouched.
 func (s *Syncer) PushWithProgressSubset(ctx context.Context, plan Plan, only map[string]bool, onProgress func(ProgressEvent)) (Result, error) {
 	return s.push(ctx, plan, only, onProgress, true)
 }
 
 func (s *Syncer) push(ctx context.Context, plan Plan, only map[string]bool, onProgress func(ProgressEvent), continueOnError bool) (Result, error) {
+	// continueOnError always dispatches to the parallel mode above this
+	// sequential body, so no continue-on-error arm is reachable here.
 	if continueOnError {
 		return s.pushParallel(ctx, plan, only, onProgress)
 	}
@@ -310,53 +450,25 @@ func (s *Syncer) push(ctx context.Context, plan Plan, only map[string]bool, onPr
 		return Result{}, err
 	}
 	prefix := plan.Root.RemotePrefix
-	// only filters which files are uploaded/reported; the manifest below
-	// is always built from the full plan, never from the subset.
-	inSubset := func(e PlanEntry) bool { return only == nil || only[e.RelPath] }
-	total := 0
-	for _, e := range plan.Entries {
-		if (e.Status == StatusLocalOnly || e.Status == StatusDiffers) && inSubset(e) {
-			total++
-		}
-	}
 	present, err := s.objectHashes(ctx, prefix)
 	if err != nil {
 		return Result{}, err
 	}
 
 	var result Result
-	failed := make(map[string]bool)
-	done := 0
-	emit := func(e PlanEntry, err error) {
-		if onProgress != nil {
-			onProgress(ProgressEvent{Action: ProgressPush, RelPath: e.RelPath, Done: done, Total: total, Failed: result.Failed, Err: err})
-		}
-	}
 	for _, e := range plan.Entries {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		if e.Status != StatusLocalOnly && e.Status != StatusDiffers {
-			continue
-		}
-		if !inSubset(e) {
+		if !isPushActionable(e) {
 			continue
 		}
 		uploaded, ferr := s.uploadOne(ctx, prefix, plan.Root.LocalPath, e, present)
-		done++
 		if ferr != nil {
-			if !continueOnError {
-				return result, ferr
-			}
-			result.Failed++
-			result.FailedPaths = append(result.FailedPaths, e.RelPath)
-			failed[e.RelPath] = true
-			emit(e, ferr)
-		} else {
-			if uploaded {
-				result.Uploaded++
-			}
-			emit(e, nil)
+			return result, ferr
+		}
+		if uploaded {
+			result.Uploaded++
 		}
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -367,72 +479,94 @@ func (s *Syncer) push(ctx context.Context, plan Plan, only map[string]bool, onPr
 		if e.Status != StatusRemoteOnly {
 			continue
 		}
-		if !present[e.RemoteSHA256] {
+		if !objectPresent(present, e.RemoteSHA256, e.RemoteSize) {
 			return result, fmt.Errorf("sync: remote-only file %q references missing object %q; refusing to write manifest", e.RelPath, objectKey(prefix, e.RemoteSHA256))
 		}
 	}
 
-	// Manifest from the full plan: unselected differs keeps its remote
-	// entry and unselected local-only stays out (see PushWithProgressSubset).
-	files := make([]ManifestEntry, 0, len(plan.Entries))
-	for _, e := range plan.Entries {
-		if failed[e.RelPath] && e.Status == StatusLocalOnly {
-			continue
-		}
-		if only != nil && e.Status == StatusLocalOnly && !only[e.RelPath] {
-			continue
-		}
-		switch {
-		case e.Status == StatusRemoteOnly:
-			files = append(files, ManifestEntry{Path: e.RelPath, SHA256: e.RemoteSHA256, Size: e.RemoteSize})
-		case e.Status == StatusDiffers && (failed[e.RelPath] || (only != nil && !only[e.RelPath])):
-			files = append(files, ManifestEntry{Path: e.RelPath, SHA256: e.RemoteSHA256, Size: e.RemoteSize})
-		default:
-			files = append(files, ManifestEntry{Path: e.RelPath, SHA256: e.LocalSHA256, Size: e.LocalSize})
-		}
-	}
-	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
-
-	data, err := json.Marshal(Manifest{Version: manifestVersion, Files: files})
-	if err != nil {
-		return result, fmt.Errorf("sync: encode manifest: %w", err)
-	}
-	key := manifestKey(prefix)
-	if err := s.Remote.Put(ctx, key, bytes.NewReader(data), int64(len(data))); err != nil {
-		return result, fmt.Errorf("sync: write manifest %q: %w", key, err)
+	files := buildManifestFiles(plan, only, func(string) bool { return false })
+	if err := s.writeManifest(ctx, prefix, files); err != nil {
+		return result, err
 	}
 	result.Written = 1
 	return result, nil
 }
 
-// uploadOne re-hashes and uploads one actionable entry. It reports whether
-// a Put actually happened (false when the object was already present).
-func (s *Syncer) uploadOne(ctx context.Context, prefix, localRoot string, e PlanEntry, present map[string]bool) (bool, error) {
-	full := localPath(localRoot, e.RelPath)
-	sha, size, err := hashLocalFile(full)
+// uploadOne opens one actionable file once: it hashes that fd, seeks back,
+// and re-reads it through a tee during Put, verifying the digest and byte
+// count actually sent against the plan. It reports whether a Put actually
+// happened (false when the object was already present with the right size).
+func (s *Syncer) uploadOne(ctx context.Context, prefix, localRoot string, e PlanEntry, present map[string]int64) (bool, error) {
+	full, err := localPath(localRoot, e.RelPath)
 	if err != nil {
-		return false, fmt.Errorf("sync: re-hash %q: %w", e.RelPath, err)
-	}
-	if sha != e.LocalSHA256 || size != e.LocalSize {
-		return false, fmt.Errorf("sync: file %q changed since scan (scanned sha256=%s size=%d, current sha256=%s size=%d)", e.RelPath, e.LocalSHA256, e.LocalSize, sha, size)
-	}
-	if present[sha] {
-		return false, nil
+		return false, err
 	}
 	f, err := os.Open(full)
 	if err != nil {
-		return false, fmt.Errorf("sync: open %q for upload: %w", e.RelPath, err)
+		return false, fmt.Errorf("sync: re-hash %q: %w", e.RelPath, err)
 	}
-	putErr := s.Remote.Put(ctx, objectKey(prefix, sha), f, size)
-	closeErr := f.Close()
-	if putErr != nil {
-		return false, fmt.Errorf("sync: upload %q to %q: %w", e.RelPath, objectKey(prefix, sha), putErr)
+	defer f.Close()
+	h := sha256.New()
+	size, err := io.Copy(h, ctxReader{ctx: ctx, r: f})
+	if err != nil {
+		return false, fmt.Errorf("sync: re-hash %q: %w", e.RelPath, err)
 	}
-	if closeErr != nil {
-		return false, fmt.Errorf("sync: close %q after upload: %w", e.RelPath, closeErr)
+	sha := hex.EncodeToString(h.Sum(nil))
+	if sha != strings.ToLower(e.LocalSHA256) || size != e.LocalSize {
+		return false, fmt.Errorf("sync: file %q changed since scan (scanned sha256=%s size=%d, current sha256=%s size=%d)", e.RelPath, e.LocalSHA256, e.LocalSize, sha, size)
 	}
-	present[sha] = true
+	if objectPresent(present, sha, size) {
+		return false, nil
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false, fmt.Errorf("sync: rewind %q for upload: %w", e.RelPath, err)
+	}
+	if err := s.putObjectVerified(ctx, prefix, e, f, size); err != nil {
+		return false, err
+	}
+	present[sha] = size
 	return true, nil
+}
+
+// countingHashWriter tees bytes into a hash while counting them.
+type countingHashWriter struct {
+	h hash.Hash
+	n int64
+}
+
+func (w *countingHashWriter) Write(p []byte) (int, error) {
+	n, err := w.h.Write(p)
+	w.n += int64(n)
+	return n, err
+}
+
+// ctxReader aborts a stream copy when ctx is cancelled, checked per chunk.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (cr ctxReader) Read(p []byte) (int, error) {
+	if err := cr.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return cr.r.Read(p)
+}
+
+// putObjectVerified Puts body (a file positioned at its start) under the
+// plan SHA-256 key through a tee, then verifies the digest and byte count
+// actually read against the plan SHA-256/size.
+func (s *Syncer) putObjectVerified(ctx context.Context, prefix string, e PlanEntry, body io.Reader, expectSize int64) error {
+	key := objectKey(prefix, strings.ToLower(e.LocalSHA256))
+	cw := &countingHashWriter{h: sha256.New()}
+	if err := s.Remote.Put(ctx, key, io.TeeReader(body, cw), expectSize); err != nil {
+		return fmt.Errorf("sync: upload %q to %q: %w", e.RelPath, key, err)
+	}
+	got := hex.EncodeToString(cw.h.Sum(nil))
+	if got != strings.ToLower(e.LocalSHA256) || cw.n != e.LocalSize {
+		return fmt.Errorf("sync: upload %q to %q failed verification (want sha256=%s size=%d, uploaded sha256=%s size=%d)", e.RelPath, key, e.LocalSHA256, e.LocalSize, got, cw.n)
+	}
+	return nil
 }
 
 // Pull downloads every differing and remote-only entry to its local path,
@@ -460,20 +594,10 @@ func (s *Syncer) pull(ctx context.Context, plan Plan, onProgress func(ProgressEv
 	if err := s.checkRemote(); err != nil {
 		return Result{}, err
 	}
+	// Legacy mode only (continue-on-error dispatches to pullParallel
+	// above, so no continue arm is reachable here; onProgress is nil).
 	prefix := plan.Root.RemotePrefix
-	total := 0
-	for _, e := range plan.Entries {
-		if e.Status == StatusDiffers || e.Status == StatusRemoteOnly {
-			total++
-		}
-	}
 	var result Result
-	done := 0
-	emit := func(e PlanEntry, err error) {
-		if onProgress != nil {
-			onProgress(ProgressEvent{Action: ProgressPull, RelPath: e.RelPath, Done: done, Total: total, Failed: result.Failed, Err: err})
-		}
-	}
 	for _, e := range plan.Entries {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -481,17 +605,8 @@ func (s *Syncer) pull(ctx context.Context, plan Plan, onProgress func(ProgressEv
 		if e.Status != StatusDiffers && e.Status != StatusRemoteOnly {
 			continue
 		}
-		ferr := s.downloadOne(ctx, prefix, pullDest(plan.Root), e, &result)
-		done++
-		if ferr != nil {
-			if !continueOnError {
-				return result, ferr
-			}
-			result.Failed++
-			result.FailedPaths = append(result.FailedPaths, e.RelPath)
-			emit(e, ferr)
-		} else {
-			emit(e, nil)
+		if ferr := s.downloadOne(ctx, prefix, pullDest(plan.Root), e, &result); ferr != nil {
+			return result, ferr
 		}
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -508,7 +623,11 @@ func (s *Syncer) downloadOne(ctx context.Context, prefix, localRoot string, e Pl
 	if err != nil {
 		return fmt.Errorf("sync: download %q from %q: %w", e.RelPath, key, err)
 	}
-	dest := localPath(localRoot, e.RelPath)
+	dest, err := localPath(localRoot, e.RelPath)
+	if err != nil {
+		rc.Close()
+		return err
+	}
 	dir := filepath.Dir(dest)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		rc.Close()
@@ -521,7 +640,7 @@ func (s *Syncer) downloadOne(ctx context.Context, prefix, localRoot string, e Pl
 	}
 	tmpName := tmp.Name()
 	h := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(tmp, h), rc)
+	_, copyErr := io.Copy(io.MultiWriter(tmp, h), ctxReader{ctx: ctx, r: rc})
 	closeErr := tmp.Close()
 	rc.Close()
 	if copyErr != nil {
@@ -533,15 +652,23 @@ func (s *Syncer) downloadOne(ctx context.Context, prefix, localRoot string, e Pl
 		return fmt.Errorf("sync: write temp file for %q: %w", e.RelPath, closeErr)
 	}
 	got := hex.EncodeToString(h.Sum(nil))
-	if got != e.RemoteSHA256 {
+	if got != strings.ToLower(e.RemoteSHA256) {
 		os.Remove(tmpName)
 		return fmt.Errorf("sync: file %q hash mismatch after download (want sha256=%s, got sha256=%s)", e.RelPath, e.RemoteSHA256, got)
 	}
-	result.Downloaded++
+	mode := os.FileMode(0o644)
+	if st, serr := os.Lstat(dest); serr == nil {
+		mode = st.Mode().Perm()
+	}
+	if err := os.Chmod(tmpName, mode); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("sync: set permissions for %q: %w", e.RelPath, err)
+	}
 	if err := renameReplace(tmpName, dest); err != nil {
 		os.Remove(tmpName)
 		return fmt.Errorf("sync: install downloaded file %q: %w", e.RelPath, err)
 	}
+	result.Downloaded++
 	result.Written++
 	return nil
 }
@@ -554,40 +681,74 @@ func pullDest(root config.Root) string {
 	return root.LocalPath
 }
 
-func localPath(rootPath, relSlash string) string {
-	return filepath.Join(rootPath, filepath.FromSlash(relSlash))
+// localPath joins relSlash under rootPath and verifies the result stays
+// inside the root (defense in depth behind manifest validation).
+func localPath(rootPath, relSlash string) (string, error) {
+	joined := filepath.Join(rootPath, filepath.FromSlash(relSlash))
+	absRoot, err := filepath.Abs(rootPath)
+	if err != nil {
+		return "", fmt.Errorf("sync: resolve root for %q: %w", relSlash, err)
+	}
+	absJoined, err := filepath.Abs(joined)
+	if err != nil {
+		return "", fmt.Errorf("sync: resolve path %q: %w", relSlash, err)
+	}
+	rel, err := filepath.Rel(absRoot, absJoined)
+	if err != nil {
+		return "", fmt.Errorf("sync: resolve path %q: %w", relSlash, err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("sync: path %q escapes sync root", relSlash)
+	}
+	return joined, nil
 }
 
-func hashLocalFile(path string) (string, int64, error) {
+func hashLocalFile(ctx context.Context, path string) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", 0, err
 	}
 	defer f.Close()
 	h := sha256.New()
-	size, err := io.Copy(h, f)
+	size, err := io.Copy(h, ctxReader{ctx: ctx, r: f})
 	if err != nil {
 		return "", 0, err
 	}
 	return hex.EncodeToString(h.Sum(nil)), size, nil
 }
 
-// renameReplace moves src over dst. Windows refuses to rename over an
-// existing file in some cases, so fall back to removing dst and retrying.
+// renameReplace moves src over dst. If a direct rename fails (Windows
+// refuses to rename over an existing file in some cases), the existing
+// dst is first moved aside to a backup temp in the same directory, src is
+// renamed in, and the backup is restored if that second rename fails.
+// The original dst is never deleted before its replacement is in place.
 func renameReplace(src, dst string) error {
 	if err := os.Rename(src, dst); err == nil {
 		return nil
 	}
-	if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+	dir := filepath.Dir(dst)
+	bf, err := os.CreateTemp(dir, ".r2-sync-pull-backup-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(src, dst)
+	backup := bf.Name()
+	bf.Close()
+	os.Remove(backup)
+	if err := os.Rename(dst, backup); err != nil {
+		return err
+	}
+	if err := os.Rename(src, dst); err != nil {
+		_ = os.Rename(backup, dst)
+		return err
+	}
+	os.Remove(backup)
+	return nil
 }
 
 // progressState accumulates Result counters for the parallel WithProgress
-// modes. The mutex serializes counter updates and callback invocation, so
-// every event carries a coherent Done/Failed snapshot and callbacks never
-// run concurrently.
+// modes. Counters are updated and snapshotted under the mutex; the
+// callback is invoked after unlocking so a slow callback cannot block
+// other workers (event order by Done is therefore not guaranteed).
 type progressState struct {
 	mu          sync.Mutex
 	done        int
@@ -599,21 +760,21 @@ type progressState struct {
 	failedSet   map[string]bool
 }
 
-func (st *progressState) recordSuccess(action ProgressAction, rel string, total int, onProgress func(ProgressEvent), uploaded, downloaded, written int) {
+func (st *progressState) recordSuccess(rel string, total int, onProgress func(ProgressEvent), uploaded, downloaded, written int) {
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	st.done++
 	st.uploaded += uploaded
 	st.downloaded += downloaded
 	st.written += written
+	ev := ProgressEvent{RelPath: rel, Done: st.done, Total: total, Failed: st.failed}
+	st.mu.Unlock()
 	if onProgress != nil {
-		onProgress(ProgressEvent{Action: action, RelPath: rel, Done: st.done, Total: total, Failed: st.failed})
+		onProgress(ev)
 	}
 }
 
-func (st *progressState) recordFailure(action ProgressAction, rel string, total int, onProgress func(ProgressEvent), ferr error, downloaded int) {
+func (st *progressState) recordFailure(rel string, total int, onProgress func(ProgressEvent), ferr error, downloaded int) {
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	st.done++
 	st.downloaded += downloaded
 	st.failed++
@@ -622,8 +783,10 @@ func (st *progressState) recordFailure(action ProgressAction, rel string, total 
 		st.failedSet = make(map[string]bool)
 	}
 	st.failedSet[rel] = true
+	ev := ProgressEvent{RelPath: rel, Done: st.done, Total: total, Failed: st.failed, Err: ferr}
+	st.mu.Unlock()
 	if onProgress != nil {
-		onProgress(ProgressEvent{Action: action, RelPath: rel, Done: st.done, Total: total, Failed: st.failed, Err: ferr})
+		onProgress(ev)
 	}
 }
 
@@ -652,35 +815,36 @@ func (st *progressState) result() Result {
 }
 
 // prepUpload re-hashes one entry and checks it against the scan, exactly
-// as uploadOne does before its present-object shortcut.
-func (s *Syncer) prepUpload(localRoot string, e PlanEntry) (string, int64, error) {
-	full := localPath(localRoot, e.RelPath)
-	sha, size, err := hashLocalFile(full)
+// as uploadOne does before its present-object shortcut. The worker's
+// tee-verify during Put is still the success decision.
+func (s *Syncer) prepUpload(ctx context.Context, localRoot string, e PlanEntry) (string, int64, error) {
+	full, err := localPath(localRoot, e.RelPath)
+	if err != nil {
+		return "", 0, err
+	}
+	sha, size, err := hashLocalFile(ctx, full)
 	if err != nil {
 		return "", 0, fmt.Errorf("sync: re-hash %q: %w", e.RelPath, err)
 	}
-	if sha != e.LocalSHA256 || size != e.LocalSize {
+	if sha != strings.ToLower(e.LocalSHA256) || size != e.LocalSize {
 		return "", 0, fmt.Errorf("sync: file %q changed since scan (scanned sha256=%s size=%d, current sha256=%s size=%d)", e.RelPath, e.LocalSHA256, e.LocalSize, sha, size)
 	}
 	return sha, size, nil
 }
 
-// putObjectFile opens and uploads one prepared entry, mirroring uploadOne.
+// putObjectFile opens and uploads one prepared entry through the same
+// tee-verify as the sequential path.
 func (s *Syncer) putObjectFile(ctx context.Context, prefix, localRoot string, e PlanEntry, sha string, size int64) error {
-	full := localPath(localRoot, e.RelPath)
+	full, err := localPath(localRoot, e.RelPath)
+	if err != nil {
+		return err
+	}
 	f, err := os.Open(full)
 	if err != nil {
 		return fmt.Errorf("sync: open %q for upload: %w", e.RelPath, err)
 	}
-	putErr := s.Remote.Put(ctx, objectKey(prefix, sha), f, size)
-	closeErr := f.Close()
-	if putErr != nil {
-		return fmt.Errorf("sync: upload %q to %q: %w", e.RelPath, objectKey(prefix, sha), putErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("sync: close %q after upload: %w", e.RelPath, closeErr)
-	}
-	return nil
+	defer f.Close()
+	return s.putObjectVerified(ctx, prefix, e, f, size)
 }
 
 type parallelPushJob struct {
@@ -689,7 +853,7 @@ type parallelPushJob struct {
 	size  int64
 }
 
-// pushParallel is the parallel form of PushWithProgress: preparation
+// pushParallel is the parallel continue-on-error push: preparation
 // (re-hash, present-object skip) runs sequentially in plan order, then up
 // to progressWorkers goroutines Put objects concurrently. Entries that
 // share one SHA-256 upload once (the first in plan order); duplicates
@@ -704,7 +868,7 @@ func (s *Syncer) pushParallel(ctx context.Context, plan Plan, only map[string]bo
 	inSubset := func(e PlanEntry) bool { return only == nil || only[e.RelPath] }
 	total := 0
 	for _, e := range plan.Entries {
-		if (e.Status == StatusLocalOnly || e.Status == StatusDiffers) && inSubset(e) {
+		if isPushActionable(e) && inSubset(e) {
 			total++
 		}
 	}
@@ -725,19 +889,19 @@ func (s *Syncer) pushParallel(ctx context.Context, plan Plan, only map[string]bo
 		if err := ctx.Err(); err != nil {
 			return state.result(), err
 		}
-		if e.Status != StatusLocalOnly && e.Status != StatusDiffers {
+		if !isPushActionable(e) {
 			continue
 		}
 		if !inSubset(e) {
 			continue
 		}
-		sha, size, perr := s.prepUpload(plan.Root.LocalPath, e)
+		sha, size, perr := s.prepUpload(ctx, plan.Root.LocalPath, e)
 		if perr != nil {
-			state.recordFailure(ProgressPush, e.RelPath, total, onProgress, perr, 0)
+			state.recordFailure(e.RelPath, total, onProgress, perr, 0)
 			continue
 		}
-		if present[sha] {
-			state.recordSuccess(ProgressPush, e.RelPath, total, onProgress, 0, 0, 0)
+		if objectPresent(present, sha, size) {
+			state.recordSuccess(e.RelPath, total, onProgress, 0, 0, 0)
 			continue
 		}
 		if queued[sha] {
@@ -756,7 +920,7 @@ func (s *Syncer) pushParallel(ctx context.Context, plan Plan, only map[string]bo
 
 	var resMu sync.Mutex
 	primaryErr := make(map[string]error)
-	var uploadedSHAs []string
+	var uploadedSHAs []parallelPushJob
 	workers := progressWorkers
 	if len(queue) < workers {
 		workers = len(queue)
@@ -778,13 +942,13 @@ func (s *Syncer) pushParallel(ctx context.Context, plan Plan, only map[string]bo
 					resMu.Lock()
 					primaryErr[job.sha] = ferr
 					resMu.Unlock()
-					state.recordFailure(ProgressPush, job.entry.RelPath, total, onProgress, ferr, 0)
+					state.recordFailure(job.entry.RelPath, total, onProgress, ferr, 0)
 					continue
 				}
 				resMu.Lock()
-				uploadedSHAs = append(uploadedSHAs, job.sha)
+				uploadedSHAs = append(uploadedSHAs, job)
 				resMu.Unlock()
-				state.recordSuccess(ProgressPush, job.entry.RelPath, total, onProgress, 1, 0, 0)
+				state.recordSuccess(job.entry.RelPath, total, onProgress, 1, 0, 0)
 			}
 		}()
 	}
@@ -795,57 +959,30 @@ func (s *Syncer) pushParallel(ctx context.Context, plan Plan, only map[string]bo
 	}
 	for _, d := range dups {
 		if ferr, failed := primaryErr[d.sha]; failed {
-			state.recordFailure(ProgressPush, d.entry.RelPath, total, onProgress, ferr, 0)
+			state.recordFailure(d.entry.RelPath, total, onProgress, ferr, 0)
 		} else {
-			state.recordSuccess(ProgressPush, d.entry.RelPath, total, onProgress, 0, 0, 0)
+			state.recordSuccess(d.entry.RelPath, total, onProgress, 0, 0, 0)
 		}
 		if err := ctx.Err(); err != nil {
 			return state.result(), err
 		}
 	}
-	for _, sha := range uploadedSHAs {
-		present[sha] = true
+	for _, job := range uploadedSHAs {
+		present[job.sha] = job.size
 	}
 
 	for _, e := range plan.Entries {
 		if e.Status != StatusRemoteOnly {
 			continue
 		}
-		if !present[e.RemoteSHA256] {
+		if !objectPresent(present, e.RemoteSHA256, e.RemoteSize) {
 			return state.result(), fmt.Errorf("sync: remote-only file %q references missing object %q; refusing to write manifest", e.RelPath, objectKey(prefix, e.RemoteSHA256))
 		}
 	}
 
-	// Manifest from the full plan, identical rules to the sequential push:
-	// unselected differs keeps its remote entry and unselected local-only
-	// stays out (see PushWithProgressSubset).
-	failed := func(rel string) bool { return state.hasFailed(rel) }
-	files := make([]ManifestEntry, 0, len(plan.Entries))
-	for _, e := range plan.Entries {
-		if failed(e.RelPath) && e.Status == StatusLocalOnly {
-			continue
-		}
-		if only != nil && e.Status == StatusLocalOnly && !only[e.RelPath] {
-			continue
-		}
-		switch {
-		case e.Status == StatusRemoteOnly:
-			files = append(files, ManifestEntry{Path: e.RelPath, SHA256: e.RemoteSHA256, Size: e.RemoteSize})
-		case e.Status == StatusDiffers && (failed(e.RelPath) || (only != nil && !only[e.RelPath])):
-			files = append(files, ManifestEntry{Path: e.RelPath, SHA256: e.RemoteSHA256, Size: e.RemoteSize})
-		default:
-			files = append(files, ManifestEntry{Path: e.RelPath, SHA256: e.LocalSHA256, Size: e.LocalSize})
-		}
-	}
-	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
-
-	data, err := json.Marshal(Manifest{Version: manifestVersion, Files: files})
-	if err != nil {
-		return state.result(), fmt.Errorf("sync: encode manifest: %w", err)
-	}
-	key := manifestKey(prefix)
-	if err := s.Remote.Put(ctx, key, bytes.NewReader(data), int64(len(data))); err != nil {
-		return state.result(), fmt.Errorf("sync: write manifest %q: %w", key, err)
+	files := buildManifestFiles(plan, only, func(rel string) bool { return state.hasFailed(rel) })
+	if err := s.writeManifest(ctx, prefix, files); err != nil {
+		return state.result(), err
 	}
 	result := state.result()
 	result.Written = 1
@@ -894,10 +1031,10 @@ func (s *Syncer) pullParallel(ctx context.Context, plan Plan, onProgress func(Pr
 					if ctx.Err() != nil {
 						return
 					}
-					state.recordFailure(ProgressPull, e.RelPath, total, onProgress, ferr, local.Downloaded)
+					state.recordFailure(e.RelPath, total, onProgress, ferr, local.Downloaded)
 					continue
 				}
-				state.recordSuccess(ProgressPull, e.RelPath, total, onProgress, 0, local.Downloaded, local.Written)
+				state.recordSuccess(e.RelPath, total, onProgress, 0, local.Downloaded, local.Written)
 			}
 		}()
 	}

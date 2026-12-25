@@ -432,3 +432,194 @@ func keys(m map[string]string) []string {
 	}
 	return out
 }
+
+func TestShareFolderCaseFoldExcludes(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "proj")
+	writeFile(t, filepath.Join(root, ".ENV"), "SECRET=1")
+	writeFile(t, filepath.Join(root, ".GIT", "config"), "gitconfig")
+	writeFile(t, filepath.Join(root, "Node_Modules", "x.js"), "x")
+	writeFile(t, filepath.Join(root, "keep.txt"), "keep")
+
+	fake := remote.NewFake()
+	svc := &Service{Remote: fake, Policy: defaultPolicy(t)}
+	res, err := svc.Share(context.Background(), root, time.Hour, nil)
+	if err != nil {
+		t.Fatalf("share folder: %v", err)
+	}
+	entries := zipEntries(t, readObject(t, fake, res.Key))
+	if len(entries) != 1 {
+		t.Fatalf("zip entries = %v, want only keep.txt", keys(entries))
+	}
+	if got := entries["proj/keep.txt"]; got != "keep" {
+		t.Errorf("keep entry = %q, want keep (entries=%v)", got, keys(entries))
+	}
+}
+
+func TestShareSingleFileInsideGitFolderBlocked(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, ".git", "config")
+	writeFile(t, p, "gitconfig")
+
+	fake := remote.NewFake()
+	svc := &Service{Remote: fake, Policy: defaultPolicy(t)}
+	_, err := svc.Share(context.Background(), p, time.Hour, nil)
+	if err == nil || !strings.Contains(err.Error(), "vcs") {
+		t.Fatalf("Share(.git/config file) err = %v, want vcs rule error", err)
+	}
+	objs, _ := fake.List(context.Background(), "Share/")
+	if len(objs) != 0 {
+		t.Errorf("objects = %v, want empty", objs)
+	}
+}
+
+func TestShareEmptyPolicyExcludesNodeModules(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "proj")
+	writeFile(t, filepath.Join(root, "node_modules", "x.js"), "x")
+	writeFile(t, filepath.Join(root, "keep.txt"), "keep")
+
+	fake := remote.NewFake()
+	svc := &Service{Remote: fake, Policy: customcfg.SharePolicy{}}
+	res, err := svc.Share(context.Background(), root, time.Hour, nil)
+	if err != nil {
+		t.Fatalf("share with empty policy: %v", err)
+	}
+	entries := zipEntries(t, readObject(t, fake, res.Key))
+	if len(entries) != 1 || entries["proj/keep.txt"] != "keep" {
+		t.Errorf("entries = %v, want only proj/keep.txt (empty policy = all rules on)", keys(entries))
+	}
+}
+
+func TestSecretKeyPatternsExpanded(t *testing.T) {
+	policy := defaultPolicy(t)
+	for _, comp := range []string{
+		"id_rsa", "ID_ED25519_backup", "id_ecdsa", "id_dsa.pub",
+		"cert.pem", "key.pem.txt", "a.key.bak", "store.p12", "cert.PFX", "x.p8",
+	} {
+		if rule, excluded := excludedRule(policy, comp); !excluded || rule != "secretKeys" {
+			t.Errorf("excludedRule(%q) = %q/%v, want secretKeys/true", comp, rule, excluded)
+		}
+	}
+	for _, comp := range []string{"monkey.txt", "keyboard.txt", "id.pub", "keep.txt"} {
+		if rule, excluded := excludedRule(policy, comp); excluded {
+			t.Errorf("excludedRule(%q) = %q/true, want not excluded", comp, rule)
+		}
+	}
+	// Case-folded env / vcs / nodeModules names at component level.
+	for comp, wantRule := range map[string]string{
+		".ENV": "envFiles", ".Env.Local": "envFiles", ".GIT": "vcs", "Node_Modules": "nodeModules", "DIST": "buildOutputs",
+	} {
+		rule, excluded := excludedRule(policy, comp)
+		if !excluded || rule != wantRule {
+			t.Errorf("excludedRule(%q) = %q/%v, want %q/true", comp, rule, excluded, wantRule)
+		}
+	}
+}
+
+type presignFailRemote struct {
+	*remote.Fake
+}
+
+func (r *presignFailRemote) PresignGet(ctx context.Context, key string, expiry time.Duration) (string, error) {
+	return "", errors.New("test presign failure")
+}
+
+func TestSharePresignFailureCleansUpObject(t *testing.T) {
+	t.Run("single file", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "hello.txt")
+		writeFile(t, p, "hello")
+		fake := remote.NewFake()
+		svc := &Service{Remote: &presignFailRemote{Fake: fake}, Policy: defaultPolicy(t)}
+		if _, err := svc.Share(context.Background(), p, time.Hour, nil); err == nil {
+			t.Fatal("Share with failing presign succeeded, want error")
+		}
+		objs, _ := fake.List(context.Background(), "Share/")
+		if len(objs) != 0 {
+			t.Errorf("objects after presign failure = %v, want cleaned up", objs)
+		}
+	})
+	t.Run("folder", func(t *testing.T) {
+		dir := t.TempDir()
+		root := filepath.Join(dir, "proj")
+		writeFile(t, filepath.Join(root, "a.txt"), "aaa")
+		fake := remote.NewFake()
+		svc := &Service{Remote: &presignFailRemote{Fake: fake}, Policy: defaultPolicy(t)}
+		if _, err := svc.Share(context.Background(), root, time.Hour, nil); err == nil {
+			t.Fatal("Share folder with failing presign succeeded, want error")
+		}
+		objs, _ := fake.List(context.Background(), "Share/")
+		if len(objs) != 0 {
+			t.Errorf("objects after presign failure = %v, want cleaned up", objs)
+		}
+	})
+}
+
+func TestShareSingleFileCancelAfterPutCleansUp(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "hello.txt")
+	writeFile(t, p, "hello")
+	fake := remote.NewFake()
+	svc := &Service{Remote: fake, Policy: defaultPolicy(t)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := svc.Share(ctx, p, time.Hour, func(ProgressEvent) { cancel() })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Share err = %v, want context.Canceled", err)
+	}
+	objs, _ := fake.List(context.Background(), "Share/")
+	if len(objs) != 0 {
+		t.Errorf("objects after cancel-after-put = %v, want cleaned up", objs)
+	}
+}
+
+// shortPutRemote reads only 2 bytes of the body then stores just those,
+// so the share counting reader sees fewer bytes than the file size.
+type shortPutRemote struct {
+	*remote.Fake
+}
+
+func (r *shortPutRemote) Put(ctx context.Context, key string, body io.Reader, size int64) error {
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(body, buf); err != nil {
+		return err
+	}
+	return r.Fake.Put(ctx, key, bytes.NewReader(buf), 2)
+}
+
+func TestShareSingleFileShortPutCleansUp(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "hello.txt")
+	writeFile(t, p, "hello world")
+	fake := remote.NewFake()
+	svc := &Service{Remote: &shortPutRemote{Fake: fake}, Policy: defaultPolicy(t)}
+	_, err := svc.Share(context.Background(), p, time.Hour, nil)
+	if err == nil || !strings.Contains(err.Error(), "bytes") {
+		t.Fatalf("Share short put err = %v, want byte-count mismatch error", err)
+	}
+	objs, _ := fake.List(context.Background(), "Share/")
+	if len(objs) != 0 {
+		t.Errorf("objects after short put = %v, want cleaned up", objs)
+	}
+}
+
+func TestZipOneReplacesBackslashInEntryName(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "real.txt")
+	writeFile(t, p, "data")
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	f := shareFile{full: p, rel: "sub\\evil.txt", size: 4}
+	if err := zipOne(context.Background(), zw, "proj/sub\\evil.txt", f); err != nil {
+		t.Fatalf("zipOne: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close zip: %v", err)
+	}
+	entries := zipEntries(t, buf.Bytes())
+	got, ok := entries["proj/sub_evil.txt"]
+	if !ok || got != "data" {
+		t.Errorf("entries = %v, want proj/sub_evil.txt=data", keys(entries))
+	}
+}

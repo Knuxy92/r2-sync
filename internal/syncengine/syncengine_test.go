@@ -683,13 +683,12 @@ func TestPushWithProgressSuccessAll(t *testing.T) {
 	if err != nil {
 		t.Fatalf("diff: %v", err)
 	}
-	var events []ProgressEvent
-	res, err := s.PushWithProgress(ctx, plan, func(ev ProgressEvent) {
-		events = append(events, ev)
-	})
+	rec := &eventRecorder{}
+	res, err := s.PushWithProgressSubset(ctx, plan, nil, rec.record)
 	if err != nil {
 		t.Fatalf("push with progress: %v", err)
 	}
+	events := rec.all()
 	if res.Uploaded != 3 || res.Failed != 0 || len(res.FailedPaths) != 0 || res.Written != 1 {
 		t.Errorf("Result = %+v, want Uploaded=3 Failed=0 Written=1", res)
 	}
@@ -703,9 +702,6 @@ func TestPushWithProgressSuccessAll(t *testing.T) {
 		if !ok {
 			t.Errorf("no event for %q in %+v", rel, events)
 			continue
-		}
-		if ev.Action != ProgressPush || string(ev.Action) != "push" {
-			t.Errorf("event %s Action = %q, want push", rel, ev.Action)
 		}
 		if ev.Failed != 0 || ev.Err != nil {
 			t.Errorf("event %s Failed/Err = %d/%v, want 0/nil", rel, ev.Failed, ev.Err)
@@ -781,13 +777,12 @@ func TestPushWithProgressContinueOnErrorManifestHonest(t *testing.T) {
 		t.Fatalf("diff.txt status = %q, want differs", e.Status)
 	}
 
-	var events []ProgressEvent
-	res, err := ws.PushWithProgress(ctx, plan2, func(ev ProgressEvent) {
-		events = append(events, ev)
-	})
+	rec := &eventRecorder{}
+	res, err := ws.PushWithProgressSubset(ctx, plan2, nil, rec.record)
 	if err != nil {
 		t.Fatalf("push with progress err = %v, want nil (continue-on-error completes every file)", err)
 	}
+	events := rec.all()
 	if res.Uploaded != 1 || res.Written != 1 {
 		t.Errorf("Result Uploaded/Written = %d/%d, want 1/1 (only good.txt)", res.Uploaded, res.Written)
 	}
@@ -873,13 +868,14 @@ func TestPushWithProgressCancelKeepsOldManifest(t *testing.T) {
 
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	var events []ProgressEvent
-	res, err := s.PushWithProgress(cctx, plan2, func(ev ProgressEvent) {
-		events = append(events, ev)
-		if len(events) == 1 {
+	rec := &eventRecorder{}
+	res, err := s.PushWithProgressSubset(cctx, plan2, nil, func(ev ProgressEvent) {
+		rec.record(ev)
+		if rec.count() == 1 {
 			cancel()
 		}
 	})
+	events := rec.all()
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
@@ -918,13 +914,12 @@ func TestPullWithProgressContinueOnError(t *testing.T) {
 		t.Fatalf("diff dst: %v", err)
 	}
 
-	var events []ProgressEvent
-	res, err := ws.PullWithProgress(ctx, plan2, func(ev ProgressEvent) {
-		events = append(events, ev)
-	})
+	rec := &eventRecorder{}
+	res, err := ws.PullWithProgress(ctx, plan2, rec.record)
 	if err != nil {
 		t.Fatalf("pull with progress err = %v, want nil (continue-on-error)", err)
 	}
+	events := rec.all()
 	if res.Downloaded != 2 || res.Written != 2 || res.Failed != 1 || !reflect.DeepEqual(res.FailedPaths, []string{"b.txt"}) {
 		t.Errorf("Result = %+v, want Downloaded=2 Written=2 Failed=1 FailedPaths=[b.txt]", res)
 	}
@@ -938,9 +933,6 @@ func TestPullWithProgressContinueOnError(t *testing.T) {
 		if !ok {
 			t.Errorf("no event for %q in %+v", rel, events)
 			continue
-		}
-		if ev.Action != ProgressPull {
-			t.Errorf("event %s Action = %q, want pull", rel, ev.Action)
 		}
 		if (ev.Err != nil) != wantErr {
 			t.Errorf("event %s Err = %v, want hasErr=%v", rel, ev.Err, wantErr)
@@ -994,13 +986,12 @@ func TestPullWithProgressHashMismatchKeepsLocalAndNoTemp(t *testing.T) {
 		t.Fatalf("b.txt status = %q, want differs", e.Status)
 	}
 
-	var events []ProgressEvent
-	res, err := ws.PullWithProgress(ctx, plan2, func(ev ProgressEvent) {
-		events = append(events, ev)
-	})
+	rec := &eventRecorder{}
+	res, err := ws.PullWithProgress(ctx, plan2, rec.record)
 	if err != nil {
 		t.Fatalf("pull with progress err = %v, want nil (continue-on-error)", err)
 	}
+	events := rec.all()
 	if res.Downloaded != 2 || res.Failed != 1 || !reflect.DeepEqual(res.FailedPaths, []string{"b.txt"}) {
 		t.Errorf("Result = %+v, want Downloaded=2 Failed=1 FailedPaths=[b.txt]", res)
 	}
@@ -1033,7 +1024,7 @@ func TestWithProgressNilCallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("diff: %v", err)
 	}
-	res, err := s.PushWithProgress(ctx, plan, nil)
+	res, err := s.PushWithProgressSubset(ctx, plan, nil, nil)
 	if err != nil {
 		t.Fatalf("push with nil callback: %v", err)
 	}
@@ -1284,13 +1275,12 @@ func TestPushWithProgressSubsetDiffersFailureKeepsRemoteHash(t *testing.T) {
 		t.Fatalf("good.txt status = %q, want local-only", e.Status)
 	}
 
-	var events []ProgressEvent
-	res, err := ws.PushWithProgressSubset(ctx, plan2, map[string]bool{"diff.txt": true, "good.txt": true}, func(ev ProgressEvent) {
-		events = append(events, ev)
-	})
+	rec := &eventRecorder{}
+	res, err := ws.PushWithProgressSubset(ctx, plan2, map[string]bool{"diff.txt": true, "good.txt": true}, rec.record)
 	if err != nil {
 		t.Fatalf("subset push err = %v, want nil (continue-on-error)", err)
 	}
+	events := rec.all()
 	if res.Uploaded != 1 || res.Written != 1 {
 		t.Errorf("Result Uploaded/Written = %d/%d, want 1/1 (only good.txt)", res.Uploaded, res.Written)
 	}
@@ -1370,13 +1360,14 @@ func TestPushWithProgressSubsetCancelKeepsOldManifest(t *testing.T) {
 
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	var events []ProgressEvent
+	rec := &eventRecorder{}
 	res, err := s.PushWithProgressSubset(cctx, plan2, map[string]bool{"a.txt": true, "c.txt": true}, func(ev ProgressEvent) {
-		events = append(events, ev)
-		if len(events) == 1 {
+		rec.record(ev)
+		if rec.count() == 1 {
 			cancel()
 		}
 	})
+	events := rec.all()
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
@@ -1443,6 +1434,12 @@ func (r *eventRecorder) record(ev ProgressEvent) {
 	r.events = append(r.events, ev)
 }
 
+func (r *eventRecorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.events)
+}
+
 func (r *eventRecorder) all() []ProgressEvent {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1460,7 +1457,7 @@ func TestPushWithProgressParallelManyFilesSynced(t *testing.T) {
 		t.Fatalf("diff: %v", err)
 	}
 	rec := &eventRecorder{}
-	res, err := s.PushWithProgress(ctx, plan, rec.record)
+	res, err := s.PushWithProgressSubset(ctx, plan, nil, rec.record)
 	if err != nil {
 		t.Fatalf("parallel push: %v", err)
 	}
@@ -1533,7 +1530,7 @@ func TestPushWithProgressParallelPartialFailuresHonestManifest(t *testing.T) {
 	}
 
 	rec := &eventRecorder{}
-	res, err := ws.PushWithProgress(ctx, plan2, rec.record)
+	res, err := ws.PushWithProgressSubset(ctx, plan2, nil, rec.record)
 	if err != nil {
 		t.Fatalf("push err = %v, want nil (continue-on-error)", err)
 	}
@@ -1671,7 +1668,7 @@ func TestPushWithProgressParallelCancelReturnsNoManifest(t *testing.T) {
 	var perr error
 	go func() {
 		defer close(done)
-		res, perr = s.PushWithProgress(cctx, plan2, func(ev ProgressEvent) {
+		res, perr = s.PushWithProgressSubset(cctx, plan2, nil, func(ev ProgressEvent) {
 			rec.record(ev)
 			once.Do(cancel)
 		})
@@ -1731,5 +1728,282 @@ func TestPullWithProgressParallelCancelReturns(t *testing.T) {
 	}
 	if !errors.Is(perr, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", perr)
+	}
+}
+
+func putManifestDirect(t *testing.T, fake *remote.Fake, prefix string, m Manifest) {
+	t.Helper()
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	if err := fake.Put(context.Background(), ManifestKey(prefix), bytes.NewReader(data), int64(len(data))); err != nil {
+		t.Fatalf("put manifest: %v", err)
+	}
+}
+
+func TestLoadManifestValidationRejectsBadEntries(t *testing.T) {
+	ctx := context.Background()
+	validSHA := strings.Repeat("a", 64)
+	entry := func(path, sha string, size int64) ManifestEntry {
+		return ManifestEntry{Path: path, SHA256: sha, Size: size}
+	}
+	cases := []struct {
+		name string
+		m    Manifest
+	}{
+		{"version 2", Manifest{Version: 2, Files: []ManifestEntry{entry("a.txt", validSHA, 1)}}},
+		{"version 0", Manifest{Version: 0, Files: []ManifestEntry{entry("a.txt", validSHA, 1)}}},
+		{"empty path", Manifest{Version: 1, Files: []ManifestEntry{entry("", validSHA, 1)}}},
+		{"absolute slash", Manifest{Version: 1, Files: []ManifestEntry{entry("/etc/passwd", validSHA, 1)}}},
+		{"volume", Manifest{Version: 1, Files: []ManifestEntry{entry("C:/evil.txt", validSHA, 1)}}},
+		{"backslash", Manifest{Version: 1, Files: []ManifestEntry{entry("sub\\evil.txt", validSHA, 1)}}},
+		{"dotdot leading", Manifest{Version: 1, Files: []ManifestEntry{entry("../evil.txt", validSHA, 1)}}},
+		{"dotdot middle", Manifest{Version: 1, Files: []ManifestEntry{entry("a/../b.txt", validSHA, 1)}}},
+		{"dotdot trailing", Manifest{Version: 1, Files: []ManifestEntry{entry("a/..", validSHA, 1)}}},
+		{"duplicate path", Manifest{Version: 1, Files: []ManifestEntry{entry("a.txt", validSHA, 1), entry("a.txt", validSHA, 1)}}},
+		{"sha short", Manifest{Version: 1, Files: []ManifestEntry{entry("a.txt", "abc", 1)}}},
+		{"sha non-hex", Manifest{Version: 1, Files: []ManifestEntry{entry("a.txt", strings.Repeat("g", 64), 1)}}},
+		{"sha empty", Manifest{Version: 1, Files: []ManifestEntry{entry("a.txt", "", 1)}}},
+		{"negative size", Manifest{Version: 1, Files: []ManifestEntry{entry("a.txt", validSHA, -1)}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := remote.NewFake()
+			s := NewSyncer(fake)
+			putManifestDirect(t, fake, "Skills/", tc.m)
+			if _, err := s.LoadManifest(ctx, "Skills/"); err == nil {
+				t.Fatalf("LoadManifest(%s) succeeded, want validation error", tc.name)
+			} else if sha := tc.m.Files[0].SHA256; len(sha) >= 64 && strings.Contains(err.Error(), sha) {
+				t.Errorf("error dumps sha value: %v", err)
+			}
+		})
+	}
+
+	t.Run("uppercase sha normalized", func(t *testing.T) {
+		fake := remote.NewFake()
+		s := NewSyncer(fake)
+		putManifestDirect(t, fake, "Skills/", Manifest{Version: 1, Files: []ManifestEntry{entry("a.txt", strings.Repeat("AB", 32), 3)}})
+		m, err := s.LoadManifest(ctx, "Skills/")
+		if err != nil {
+			t.Fatalf("LoadManifest uppercase sha: %v", err)
+		}
+		if m.Files[0].SHA256 != strings.Repeat("ab", 32) {
+			t.Errorf("sha = %q, want lowercase normalized", m.Files[0].SHA256)
+		}
+	})
+}
+
+func TestLocalPathRejectsEscape(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{"../evil.txt", "a/../../evil.txt"} {
+		if _, err := localPath(root, rel); err == nil {
+			t.Errorf("localPath(%q) succeeded, want escape error", rel)
+		}
+	}
+	if _, err := localPath(root, "sub/ok.txt"); err != nil {
+		t.Errorf("localPath(sub/ok.txt): %v", err)
+	}
+}
+
+func TestSyncedMissingObjectPushRepairs(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{"a.txt": "repair-me"}, "Skills/")
+	entries := scan(t, root)
+	sha := hashByPath(entries)["a.txt"].SHA256
+
+	plan, err := s.Diff(ctx, root, entries)
+	if err != nil {
+		t.Fatalf("diff: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push: %v", err)
+	}
+
+	objKey := "Skills/objects/" + sha
+	if err := fake.Delete(ctx, objKey); err != nil {
+		t.Fatalf("delete object: %v", err)
+	}
+	plan2, err := s.Diff(ctx, root, entries)
+	if err != nil {
+		t.Fatalf("diff after delete: %v", err)
+	}
+	if e := planEntry(t, plan2, "a.txt"); e.Status != StatusSynced || !e.RemoteObjectMissing {
+		t.Fatalf("a.txt = %+v, want synced with RemoteObjectMissing", e)
+	}
+
+	res, err := s.Push(ctx, plan2)
+	if err != nil {
+		t.Fatalf("repair push: %v", err)
+	}
+	if res.Uploaded != 1 {
+		t.Errorf("repair Uploaded = %d, want 1", res.Uploaded)
+	}
+	if got := string(getBytes(t, fake, objKey)); got != "repair-me" {
+		t.Errorf("restored object = %q, want repair-me", got)
+	}
+	plan3, err := s.Diff(ctx, root, entries)
+	if err != nil {
+		t.Fatalf("diff after repair: %v", err)
+	}
+	if e := planEntry(t, plan3, "a.txt"); e.Status != StatusSynced || e.RemoteObjectMissing {
+		t.Errorf("a.txt after repair = %+v, want synced present", e)
+	}
+
+	// A failed repair keeps the previous remote manifest entry (size 999).
+	if err := fake.Delete(ctx, objKey); err != nil {
+		t.Fatalf("delete object again: %v", err)
+	}
+	putManifestDirect(t, fake, "Skills/", Manifest{Version: 1, Files: []ManifestEntry{{Path: "a.txt", SHA256: sha, Size: 999}}})
+	plan4, err := s.Diff(ctx, root, entries)
+	if err != nil {
+		t.Fatalf("diff crafted size manifest: %v", err)
+	}
+	wrapped := NewSyncer(&failingRemote{Fake: fake, failPutKeys: map[string]bool{objKey: true}})
+	res, err = wrapped.PushWithProgressSubset(ctx, plan4, nil, nil)
+	if err != nil {
+		t.Fatalf("failed repair push: %v", err)
+	}
+	if res.Failed != 1 || len(res.FailedPaths) != 1 || res.FailedPaths[0] != "a.txt" {
+		t.Errorf("failed repair Result = %+v, want Failed=1 [a.txt]", res)
+	}
+	m, err := s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	if fe, ok := findManifestEntry(m, "a.txt"); !ok || fe.Size != 999 || fe.SHA256 != sha {
+		t.Errorf("manifest after failed repair = %+v (found=%v), want remote entry size=999 sha=%s", fe, ok, sha)
+	}
+
+	// Unselected synced-missing in a subset push also keeps the remote entry.
+	res, err = s.PushWithProgressSubset(ctx, plan4, map[string]bool{}, nil)
+	if err != nil {
+		t.Fatalf("unselected subset push: %v", err)
+	}
+	if res.Uploaded != 0 || res.Failed != 0 {
+		t.Errorf("unselected subset Result = %+v, want 0/0", res)
+	}
+	m, err = s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest after unselected: %v", err)
+	}
+	if fe, ok := findManifestEntry(m, "a.txt"); !ok || fe.Size != 999 {
+		t.Errorf("manifest after unselected subset = %+v (found=%v), want remote entry kept", fe, ok)
+	}
+}
+
+// rewriteOnPutRemote rewrites the local target file (same size, different
+// bytes) when the object Put starts, simulating a file changed between
+// the prep hash and the Put read.
+type rewriteOnPutRemote struct {
+	*remote.Fake
+	target string
+}
+
+func (r *rewriteOnPutRemote) Put(ctx context.Context, key string, body io.Reader, size int64) error {
+	if strings.HasPrefix(key, "Skills/objects/") {
+		if err := os.WriteFile(r.target, []byte("BBBB"), 0o644); err != nil {
+			return err
+		}
+	}
+	return r.Fake.Put(ctx, key, body, size)
+}
+
+func TestUploadVerifyCatchesChangeBetweenHashAndPut(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("parallel", func(t *testing.T) {
+		fake := remote.NewFake()
+		root := makeRoot(t, map[string]string{"a.txt": "AAAA"}, "Skills/")
+		target := filepath.Join(root.LocalPath, "a.txt")
+		ws := NewSyncer(&rewriteOnPutRemote{Fake: fake, target: target})
+		plan, err := ws.Diff(ctx, root, scan(t, root))
+		if err != nil {
+			t.Fatalf("diff: %v", err)
+		}
+		res, err := ws.PushWithProgressSubset(ctx, plan, nil, nil)
+		if err != nil {
+			t.Fatalf("parallel push err = %v, want nil continue-on-error", err)
+		}
+		if res.Failed != 1 || !reflect.DeepEqual(res.FailedPaths, []string{"a.txt"}) {
+			t.Errorf("Result = %+v, want Failed=1 [a.txt] from tee verify", res)
+		}
+		m, err := ws.LoadManifest(ctx, "Skills/")
+		if err != nil {
+			t.Fatalf("load manifest: %v", err)
+		}
+		if len(m.Files) != 0 {
+			t.Errorf("manifest = %+v, want empty (failed local-only omitted)", m.Files)
+		}
+	})
+
+	t.Run("sequential legacy", func(t *testing.T) {
+		fake := remote.NewFake()
+		root := makeRoot(t, map[string]string{"a.txt": "AAAA"}, "Skills/")
+		target := filepath.Join(root.LocalPath, "a.txt")
+		ws := NewSyncer(&rewriteOnPutRemote{Fake: fake, target: target})
+		plan, err := ws.Diff(ctx, root, scan(t, root))
+		if err != nil {
+			t.Fatalf("diff: %v", err)
+		}
+		if _, err := ws.Push(ctx, plan); err == nil || !strings.Contains(err.Error(), "a.txt") {
+			t.Fatalf("sequential Push err = %v, want verification error naming a.txt", err)
+		}
+		m, err := ws.LoadManifest(ctx, "Skills/")
+		if err != nil {
+			t.Fatalf("load manifest: %v", err)
+		}
+		if len(m.Files) != 0 {
+			t.Errorf("manifest = %+v, want empty (abort before write)", m.Files)
+		}
+	})
+}
+
+func TestManifestMergeKeepsExternallyAddedEntry(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{"a.txt": "alpha"}, "Skills/")
+
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push v1: %v", err)
+	}
+
+	writeFiles(t, root.LocalPath, map[string]string{"b.txt": "beta"})
+	plan2, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v2: %v", err)
+	}
+
+	// Another instance adds an entry after our Diff, before our Push.
+	cur, err := s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	cur.Files = append(cur.Files, ManifestEntry{Path: "external.txt", SHA256: strings.Repeat("c", 64), Size: 3})
+	putManifestDirect(t, fake, "Skills/", *cur)
+
+	if _, err := s.Push(ctx, plan2); err != nil {
+		t.Fatalf("push v2: %v", err)
+	}
+	m, err := s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest after merge: %v", err)
+	}
+	fe, ok := findManifestEntry(m, "external.txt")
+	if !ok || fe.SHA256 != strings.Repeat("c", 64) || fe.Size != 3 {
+		t.Errorf("external entry = %+v (found=%v), want preserved c*64/3; manifest=%+v", fe, ok, m.Files)
+	}
+	if _, ok := findManifestEntry(m, "b.txt"); !ok {
+		t.Errorf("manifest missing b.txt after merge: %+v", m.Files)
+	}
+	if _, ok := findManifestEntry(m, "a.txt"); !ok {
+		t.Errorf("manifest missing a.txt after merge: %+v", m.Files)
 	}
 }
