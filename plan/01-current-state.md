@@ -1,8 +1,8 @@
 # 01 — Current State
 
 ## Verified (ตรวจจากเครื่องนี้แล้ว)
-- Workspace `Storage-cf/` มีแค่ `.env` ไฟล์เดียว ยังไม่มีโค้ด/git
-- `.env` ใน `Storage-cf/` มีครบ 4 keys และมีค่าไม่ว่างทุกตัว (ตรวจเฉพาะชื่อ key/presence
+- Workspace `r2-sync/` มีแค่ `.env` ไฟล์เดียว ยังไม่มีโค้ด/git
+- `.env` ใน `r2-sync/` มีครบ 4 keys และมีค่าไม่ว่างทุกตัว (ตรวจเฉพาะชื่อ key/presence
   ไม่ได้แสดงค่าออกมา):
   `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUGET_NAME`, `ACCOUNT_ID`
   - หมายเหตุ: ชื่อ key มี typo จริงในไฟล์คือ `R2_BUGET_NAME` (ไม่ใช่ `R2_BUCKET_NAME`)
@@ -13,7 +13,7 @@
   (ตรวจเฉพาะการมีอยู่/ขนาด ไม่ได้เปิดเนื้อหาในรอบนี้)
 - Toolchain: `go version go1.27.5 windows/amd64` พร้อมใช้, `git 2.56.1` พร้อม
 - Rust: `rustc` / `cargo` **ยังไม่ติดตั้ง** ในเครื่องนี้ (เจ้าของเลือก Go แล้ว)
-- Round 1 done (verified โดย main): module `storage-cf`, `internal/config` โหลด `.env`
+- Round 1 done (verified โดย main): module `r2-sync`, `internal/config` โหลด `.env`
   ได้ครบทั้งสองชื่อ bucket, env override, error บอกเฉพาะชื่อ key ที่ขาด, `String()` redact secret,
   default roots ตรงตารางใน 00-goal.md; `go vet` + `go test ./...` ผ่านซ้ำ, ไม่พบค่า secret จริงในโค้ด
 - Endpoint string `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` ถูกสร้างในโค้ดแล้ว
@@ -34,7 +34,7 @@
 - Round 6 done (verified โดย main): smoke กับ R2 จริงบน `TestSmoke/` prefix ผ่าน 2 รอบ
   (push/pull/hash/cleanup ครบ, ไม่แก้ engine เลย) — `cmd/r2smoke` เก็บไว้รันซ้ำ
 - Round 5 done (verified โดย main): `internal/tui` (Bubble Tea v2.4.1 `charm.land` path,
-  plain-text, confirm ก่อน push/pull) + `cmd/storage-cf/main.go` หา .env cwd→exe dir;
+  plain-text, confirm ก่อน push/pull) + `cmd/r2-sync/main.go` หา .env cwd→exe dir;
   build windows+linux exit 0, เทสต์ทั้ง repo ผ่าน (40 PASS / 1 SKIP symlink)
 - ข้อจำกัดที่รู้แล้ว: `Result.Written` ฝั่ง Push = 1 (manifest) ไม่ใช่จำนวนไฟล์;
   ไฟล์ synced แต่ object หายจะไม่ถูกซ่อมอัตโนมัติ (ดู loop-log Round 4)
@@ -93,4 +93,4 @@ Module ที่เสนอ — interface เล็ก, งานหนัก�
   ต้องขอ approve ก่อน (เจ้าของบอกว่าเลิกใช้ git เพราะยุ่งยาก จึงไม่ตั้งเป็น default)
 - Step 9 DONE (Round 11-13b): TUI tree ตัวจริง (tuishell + Backend seam, progress/esc/subset,
   manifest ไม่หลุดเมื่อส่ง subset) + config.yaml custom roots + Home probe สถานะ/last sync จริง;
-  internal/tui เดิมถูกลบแล้ว cmd/storage-cf ใช้ tuishell; พฤติกรรม List/LastModified บน R2 จริงยัง unverified
+  internal/tui เดิมถูกลบแล้ว cmd/r2-sync ใช้ tuishell; พฤติกรรม List/LastModified บน R2 จริงยัง unverified

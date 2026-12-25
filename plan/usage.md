@@ -1,11 +1,11 @@
-# วิธีใช้ storage-cf (MVP)
+# วิธีใช้ r2-sync (MVP)
 
 TUI ซิงก์โฟลเดอร์ตั้งค่าขึ้น/ลง Cloudflare R2: Push = เครื่องนี้ขึ้น bucket, Pull = bucket ลงเครื่องนี้
 
 ## Build / Run
-- Windows: `go build -o storage-cf.exe ./cmd/storage-cf` แล้วรันจากโฟลเดอร์ที่มี `.env`
-- Linux: `GOOS=linux GOARCH=amd64 go build -o storage-cf ./cmd/storage-cf`
-- ระหว่างพัฒนา: `go run ./cmd/storage-cf` จากโฟลเดอร์ Storage-cf (อ่าน .env ใน cwd, ถ้าไม่มีดูข้าง exe)
+- Windows: `go build -o r2-sync.exe ./cmd/r2-sync` แล้วรันจากโฟลเดอร์ที่มี `.env`
+- Linux: `GOOS=linux GOARCH=amd64 go build -o r2-sync ./cmd/r2-sync`
+- ระหว่างพัฒนา: `go run ./cmd/r2-sync` จากโฟลเดอร์ r2-sync (อ่าน .env ใน cwd, ถ้าไม่มีดูข้าง exe)
 - .env ต้องมี: R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUGET_NAME (หรือ R2_BUCKET_NAME), ACCOUNT_ID — ห้าม commit/push ไฟล์นี้ (อยู่ใน .gitignore แล้ว)
 - เปิดครั้งแรกโดยไม่มี .env และไม่มีค่าใน env (ต้องรันในเทอร์มินัล): โปรแกรมเข้า TUI หน้า Home พร้อมแบนเนอร์อังกฤษ `▲ R2 not configured — missing: ... — press s to set up` แถว root ทั้งหมดกดเข้าไม่ได้ กด `s` หรือ `Enter` เปิดฟอร์ม `R2 Setup`: `tab`/`↑`/`↓` เลือกช่อง, `Enter` บันทึก, `Esc` ยกเลิกกลับ Home ไม่เขียนไฟล์, `Ctrl+C` ออก — ค่าที่มีอยู่แล้วถูกเติมไว้ให้ยกเว้น secret (ว่างเสมอ แสดงเป็น • ขณะพิมพ์) วางค่าด้วย Ctrl+V ได้บนเทอร์มินัลที่รองรับ bracketed paste (Windows Terminal ให้ Ctrl+V, iTerm2 ให้ Cmd+V) — ข้อความที่วางถูกตัด CR/LF และตัวอักษรควบคุมออกเป็นบรรทัดเดียวและไม่กดบันทึกเอง; บนเทอร์มินัลที่ไม่รองรับข้อความจะมาทีละตัวอักษรเหมือนพิมพ์เอง
 - โยนไฟล์/โฟลเดอร์เข้า terminal (drag-drop หรือวาง path ด้วย Ctrl+V) ขณะอยู่หน้า Home หรือหน้า List (ไม่ใช่ตอนพิมพ์ค้นหา และไม่ใช่ในช่อง setup): เปิดหน้ายืนยัน Share ทันที path แรกคือไฟล์ที่จะแชร์ ถ้าวางมาหลาย path ใช้เฉพาะ path แรก เลือกอายุได้ `1h 3h 5h 1d 3d 7d` (default `1d`) ด้วย `tab`/`↑`/`↓` หรือเลข `1`-`6` กด `Enter` เริ่มแชร์ ไฟล์ที่ถูกตัดตาม share policy จะแสดงในรายการ Skipped หลังเสร็จ ได้ลิงก์พร้อมวันหมดอายุในหน้า result (ชื่อไฟล์เป็นลิงก์ กด Ctrl+Click เปิดในเบราว์เซอร์บนเทอร์มินัลที่รองรับ hyperlink กด `c` หรือคลิกปุ่มซ้ายที่บรรทัด Link (เฉพาะหน้า result) เพื่อ copy ลิงก์เต็มลง clipboard — หลัง copy ข้อความจะเปลี่ยนเป็น “✓ Copied — paste it anywhere”) กด `d` เพิกถอนลิงก์ (ลบ object ทิ้ง) `esc` กลับหน้าก่อน ระหว่างแชร์ `esc` ยกเลิกกลับหน้ายืนยัน
@@ -43,7 +43,7 @@ TUI ซิงก์โฟลเดอร์ตั้งค่าขึ้น/ล
 - ไฟล์ synced ที่ object หายใน remote จะไม่ถูกซ่อมอัตโนมัติ (ดู marker MISSING-OBJ ใน TUI)
 
 ## รัน smoke กับ R2 จริงซ้ำ (TEST prefix)
-`go run ./cmd/r2smoke` จาก Storage-cf/ — push/pull ใต้ TestSmoke/<เวลา>/ แล้วลบวัตถุทดสอบทิ้งเองทุกครั้ง
+`go run ./cmd/r2smoke` จาก r2-sync/ — push/pull ใต้ TestSmoke/<เวลา>/ แล้วลบวัตถุทดสอบทิ้งเองทุกครั้ง
 
 ## หมายเหตุประสิทธิภาพ
 - Push/Pull จากหน้าจอส่งไฟล์พร้อมกัน 8 ไฟล์ (เร็วกว่าแบบทีละไฟล์มากเวลาไฟล์เยอะ)

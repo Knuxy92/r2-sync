@@ -8,7 +8,7 @@ main ตรวจ evidence เองก่อนไปขั้นถัดไ�
 bucket แยกตาม prefix ดังกล่าวตั้งแต่ MVP
 
 ## Step 1 — Scaffold + Config Module [DONE — Round 1 PASS, ดู loop-log.md]
-ทำ: `go mod init storage-cf`, โครงสร้างโฟลเดอร์ตาม design ใน 01-current-state.md,
+ทำ: `go mod init r2-sync`, โครงสร้างโฟลเดอร์ตาม design ใน 01-current-state.md,
 Config Module อ่าน `.env` (alias BUGET/BUCKET), validate โดยไม่ print ค่า,
 กำหนด roots เริ่มต้น 2 roots ตามตารางใน 00-goal.md
 Check: `go test ./...` ผ่าน; test ว่า key หาย -> error มีแค่ชื่อ key (ไม่มีค่าหลุด);
@@ -92,7 +92,7 @@ build preview win+linux — ยังห้ามอ่าน config.yaml จร
   prefix ของ Custom = <Title>/, ขยาย ~ เป็น home dir จริง
 - 9c wiring: tuishell เลิก mock (สร้าง tree จาก Plan จริง, selection อ้าง path),
   Home สถานะ R2 จาก probe จริง + ชื่อผู้ใช้จาก OS + last sync จากเวลาแก้ manifest ฝั่ง R2,
-  cmd/storage-cf ใช้ tuishell แทน internal/tui เดิม (ลบของเดิมหลังเทสต์ wiring ผ่าน),
+  cmd/r2-sync ใช้ tuishell แทน internal/tui เดิม (ลบของเดิมหลังเทสต์ wiring ผ่าน),
   cmd/tui-preview ถอดหรือชี้ไปตัวจริงตามความเหมาะสมที่ main เคาะรอบนั้น
   แยก 9c เป็น 13a/13b: 13a = Backend seam + ข้อมูล Plan จริง + progress/esc/subset + main สลับไป tuishell
   (+ MockBackend ให้ preview/เทสต์ใช้ต่อ, ลบ internal/tui เดิม); 13b = Home probe สถานะ R2 จริง
@@ -102,7 +102,7 @@ build preview win+linux — ยังห้ามอ่าน config.yaml จร
 engine เพิ่ม progress events ต่อไฟล์ + ctx cancel จาก esc + continue-on-error
 (ไฟล์ที่ fail ต้องไม่ถูกเขียนลง manifest ว่าตรงกัน: differs ที่ fail เก็บ hash เดิมของ remote,
 local-only ที่ fail ไม่ใส่ใน manifest), p/P ใช้ selection หรือ cursor row ตาม spec,
-modal แสดงตัวเลขจริง, progress bar ตัวเลขจริง, แทน internal/tui เดิมใน cmd/storage-cf
+modal แสดงตัวเลขจริง, progress bar ตัวเลขจริง, แทน internal/tui เดิมใน cmd/r2-sync
 Check: go vet/test ผ่าน; เทสต์ Fake: push บางส่วนกด esc หยุด -> manifest ถูกต้องตามไฟล์ที่สำเร็จ,
 ไฟล์ fail ยัง local-only/differs ใน diff รอบถัดไป; smoke R2 จริงเฉพาะ TEST prefix เหมือนเดิม
 

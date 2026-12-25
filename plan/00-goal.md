@@ -31,7 +31,7 @@ Sync roots เริ่มต้น 2 roots แยกโฟลเดอร์ใ
 - สร้าง bucket เองโดยอัตโนมัติ (assumed ว่ามี bucket แล้ว — ขอ approve ก่อนแตะ remote จริง)
 
 ## Success Criteria (test ได้ทุกข้อ)
-1. `go test ./...` ผ่านใน `Storage-cf/`
+1. `go test ./...` ผ่านใน `r2-sync/`
 2. Build ได้ทั้ง `windows/amd64` และ `linux/amd64` จาก `go build` (GOOS/GOARCH)
 3. Smoke test บน prefix ทดสอบ: push จากโฟลเดอร์ทดสอบ -> pull ลงโฟลเดอร์เปล่า
    -> SHA-256 ทุกไฟล์ตรงกัน
@@ -41,7 +41,7 @@ Sync roots เริ่มต้น 2 roots แยกโฟลเดอร์ใ
 6. ถ้า env key หาย -> error บอกชื่อ key ที่ขาดเท่านั้น ไม่มีค่า secret โผล่ใน output/log
 
 ## What Must Not Be Touched
-- ค่าใน `Storage-cf/.env` — อ่านเพื่อใช้เท่านั้น ห้าม echo/print/commit/อัปโหลด
+- ค่าใน `r2-sync/.env` — อ่านเพื่อใช้เท่านั้น ห้าม echo/print/commit/อัปโหลด
 - ต้นฉบับจริงใน `~/.agents` และ `~/.config/opencode` ระหว่างพัฒนา/test (ใช้สำเนาใน temp dir เสมอ)
 - Object จริงใน R2 นอก prefix ทดสอบ จนกว่าจะถึงขั้น smoke test และได้ approve
-- ไฟล์ config ระดับเครื่อง/global นอก `Storage-cf/`
+- ไฟล์ config ระดับเครื่อง/global นอก `r2-sync/`

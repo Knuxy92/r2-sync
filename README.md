@@ -1,11 +1,11 @@
-# storage-cf
+# r2-sync
 
 A terminal UI that syncs your config folders to Cloudflare R2 — push/pull/diff across machines without git, plus quick expiring share links by drag & drop. For Windows and Linux.
 
 ## Features
 
 - **Push / Pull / Diff** per root folder, compared by SHA-256 against a per-prefix manifest. Nothing is ever deleted on either side.
-- **Built-in roots:** `Skills/` (~/.agents/skills) and `Config/` (~/.config/opencode, only `AGENTS.md` and `opencode.jsonc`). Add your own roots via `config.yaml`.
+- **Built-in roots:** `Skills/` (`~/.agents/skills`) and `Config/` (`~/.config/opencode`, only `AGENTS.md` and `opencode.jsonc`). Add your own roots via `config.yaml`.
 - **First-run setup on the Welcome screen:** if R2 settings are missing you get a form (secret masked), it writes `.env` for you (0600). No terminal prompts, no secret echoed.
 - **Drag & drop sharing:** drop a file or folder onto the terminal, pick an expiry (1h–7d), get a presigned download link. Sensitive/junk paths (`.env`, `.pem`/`.key`, `node_modules`, `dist`, …) are excluded by policy. Click the link line (or press `c`) to copy it, `d` revokes it.
 - **Single static binary**, no runtime dependencies.
@@ -17,27 +17,27 @@ A terminal UI that syncs your config folders to Cloudflare R2 — push/pull/diff
 
 ## Installation
 
-Download a binary from [Releases](https://github.com/Knuxy92/r2-sync/releases/latest) — `storage-cf.exe` for Windows, `storage-cf-linux-amd64` for Linux.
+Download a binary from [Releases](https://github.com/Knuxy92/r2-sync/releases/latest) — `r2-sync.exe` for Windows, `r2-sync-linux-amd64` for Linux.
 
 Or build it yourself:
 
 ```bash
 git clone https://github.com/Knuxy92/r2-sync.git
 cd r2-sync
-go build -o storage-cf ./cmd/storage-cf
-# Windows: go build -o storage-cf.exe ./cmd/storage-cf
+go build -o r2-sync ./cmd/r2-sync
+# Windows: go build -o r2-sync.exe ./cmd/r2-sync
 ```
 
 ## Usage
 
 ```bash
-./storage-cf
+./r2-sync
 ```
 
 Expected: the Welcome screen with your roots and the R2 connection status. If your `.env` is incomplete, the same screen shows a setup banner — press `s` and fill in the form.
 
 ```text
-storage-cf                                     * R2 connected
+r2-sync                                        * R2 connected
 Welcome back, <user>. Last sync 12 minutes ago
 
 > Skills      ~/.agents/skills

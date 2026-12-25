@@ -487,6 +487,20 @@ Next: Round 24 dispatch — subagent เติม mouse handling ใน tuishell
 - Main รันซ้ำ: gofmt/vet/test ทุก package + linux build ผ่าน; share_click_test.go 6 เคสผ่าน (รวม width 24)
 - UNVERIFIED: คลิกจริงบน terminal ของผู้ใช้ (การส่งพิกัดและการชนกับ Ctrl+Click เปิดลิงก์ของ terminal แต่ละตัว), Linux runtime (build อย่างเดียว)
 Next: ผู้ใช้ลองคลิกบรรทัด Link บน terminal จริง; งานค้างเดิม Push Config จริงครั้งแรกต้องตรวจ secret ใน opencode เองก่อน + approve แยก
+### Round 25 — เปลี่ยนชื่อโปรเจกต์ storage-cf -> r2-sync (ผู้ใช้ขอ)
+คำขอผู้ใช้: "ฉันลืมอีกอย่างเปลี่ยนชื่อเป็น r2-sync ก่อนๆ" (repo บน GitHub เป็น r2-sync อยู่แล้ว เหลือชื่อในตัวโปรเจกต์)
+ขอบเขตที่ล็อกโดย main:
+- Go module storage-cf -> r2-sync (import ทุกจุด), git mv cmd/storage-cf -> cmd/r2-sync, ชื่อ binary เป็น r2-sync / r2-sync.exe
+- ข้อความหัวจอ TUI "storage-cf" -> "r2-sync", README + plan/usage.md อัปเดตตามชื่อใหม่ (คำสั่ง build/run, ชื่อไฟล์), .gitignore ตามชื่อ binary ใหม่
+- plan/loop-log.md ประวัติเดิมห้าม rewrite (append-only) — บันทึกนี้คือรอยเปลี่ยนชื่อ
+- หลัง rename: main ตรวจ grep เหลือ storage-cf ได้เฉพาะในประวัติ loop-log, รัน test/build, commit refactor + push, ออก release ใหม่ v1.0.1 พร้อม binary ชื่อ r2-sync (v1.0.0 เดิมคงประวัติไว้), ปิดท้ายย้ายโฟลเดอร์บนดิสก์ Storage-cf -> r2-sync
+Next: Round 25 dispatch — subagent ทำ rename ทั้งระบบ (ไม่ commit), main re-verify + commit/push/release
+### Round 25 ผล rename เป็น r2-sync (main-verified PASS) + แก้ README strikethrough + .env.example
+- Module storage-cf -> r2-sync, cmd/storage-cf -> cmd/r2-sync (git mv), binary r2-sync(.exe), หัวจอ TUI เป็น r2-sync, docs ปัจจุบัน (README/usage/plan ปัจจุบัน/.gitignore) เปลี่ยนตาม; ประวัติใน loop-log นี้ไม่ rewrite ตามกฎ append-only; main grep ยืนยัน storage-cf เหลือเฉพาะ loop-log, gofmt/vet/test/build win+linux ผ่านทุก package
+- ผู้ใช้ส่งภาพ README strikethrough มาพอดี: สาเหตุคือ ~ ลอยสองตัว (~/.agents/skills กับ ~/.config/opencode นอก code span) จับคู่เป็น strikethrough ในตัวเรนเดอร์ — แก้โดยหุ้มทั้งสอง path เป็น code span (จุดอื่นใน README อยู่ใน code fence ปลอดภัยอยู่แล้ว)
+- เพิ่ม .env.example (4 key ค่าว่าง placeholder เท่านั้น ไม่มีค่าจริง)
+- UNVERIFIED: หัวจอ r2-sync บน terminal จริง, Linux runtime (build อย่างเดียว)
+Next: ออก release v1.0.1 พร้อม binary ชื่อ r2-sync (เก็บ v1.0.0 เป็นประวัติ) แล้วย้ายโฟลเดอร์ workspace Storage-cf -> r2-sync เป็นขั้นสุดท้าย; งานค้างเดิม Push Config จริงครั้งแรกต้องตรวจ secret เองก่อน + approve แยก
 
 
 
