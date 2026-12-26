@@ -107,7 +107,7 @@ type Backend interface {
 	Home(ctx context.Context) (HomeData, error)
 	Plan(ctx context.Context, rootIndex int) ([]EntryDTO, error)
 	Push(ctx context.Context, rootIndex int, paths []string, deletes []string, onProgress func(ProgressDTO)) (OpResult, error)
-	Pull(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error)
+	Pull(ctx context.Context, rootIndex int, paths []string, deletes []string, onProgress func(ProgressDTO)) (OpResult, error)
 	Setup(ctx context.Context) (SetupData, error)
 	SaveSetup(ctx context.Context, values map[string]string) error
 	Share(ctx context.Context, path string, expiry time.Duration, onProgress func(ShareProgressDTO)) (ShareResultDTO, error)
@@ -117,7 +117,9 @@ type Backend interface {
 // MockBackend serves the original mock dataset through the Backend seam
 // so cmd/tui-preview and the shell tests render exactly the approved
 // mock screens. Its Push/Pull are only placeholders: the shell drives
-// mock progress through its own ticker instead.
+// mock progress through its own ticker instead. Both still report
+// Deleted from the deletes slice so direct Backend calls match the real
+// backend.
 type MockBackend struct{}
 
 var _ Backend = MockBackend{}
@@ -204,8 +206,15 @@ func (b MockBackend) Push(ctx context.Context, rootIndex int, paths []string, de
 	return res, nil
 }
 
-func (b MockBackend) Pull(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error) {
-	return b.runMockOp(ctx, rootIndex, paths, onProgress, actionPull)
+// Pull mirrors Push: runMockOp counts downloads for actionable pull
+// paths, then Deleted is the number of local-only deletes requested.
+func (b MockBackend) Pull(ctx context.Context, rootIndex int, paths []string, deletes []string, onProgress func(ProgressDTO)) (OpResult, error) {
+	res, err := b.runMockOp(ctx, rootIndex, paths, onProgress, actionPull)
+	if err != nil {
+		return res, err
+	}
+	res.Deleted = len(deletes)
+	return res, nil
 }
 
 func (b MockBackend) runMockOp(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO), action actionKind) (OpResult, error) {

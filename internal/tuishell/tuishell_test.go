@@ -409,8 +409,8 @@ func TestMockDeleteConfirmKeepRemoteGoesToModalWithZeroDeletes(t *testing.T) {
 	if m.mode != modeModal {
 		t.Fatalf("mode after n = %v, want modal", m.mode)
 	}
-	if len(m.remoteDeletes) != 0 || m.deleteCandidates != nil {
-		t.Fatalf("n left delete state: deletes=%v candidates=%d", m.remoteDeletes, len(m.deleteCandidates))
+	if len(m.confirmedDeletes) != 0 || m.deleteCandidates != nil {
+		t.Fatalf("n left delete state: deletes=%v candidates=%d", m.confirmedDeletes, len(m.deleteCandidates))
 	}
 	if len(m.targets) == 0 {
 		t.Fatal("keep remote on folder with uploads should still open modal with upload targets")
@@ -482,22 +482,257 @@ func TestMockDeleteOnlyFlowReachesResultAndClears(t *testing.T) {
 	if m.mode != modeList {
 		t.Fatalf("mode after result key = %v, want list", m.mode)
 	}
-	if len(m.remoteDeletes) != 0 || m.deleteCandidates != nil || m.targets != nil {
-		t.Fatalf("mock result exit leaked state: deletes=%v candidates=%d targets=%d", m.remoteDeletes, len(m.deleteCandidates), len(m.targets))
+	if len(m.confirmedDeletes) != 0 || m.deleteCandidates != nil || m.targets != nil {
+		t.Fatalf("mock result exit leaked state: deletes=%v candidates=%d targets=%d", m.confirmedDeletes, len(m.deleteCandidates), len(m.targets))
 	}
 }
 
 func TestPullModalCountsOverwrite(t *testing.T) {
 	m := newListModel(t)
 	m, _ = press(t, m, "P")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("mode after P = %v, want delete confirm (mock has local-only descendants)", m.mode)
+	}
+	m, _ = press(t, m, "n")
 	if m.mode != modeModal {
-		t.Fatalf("mode after P = %v, want modal", m.mode)
+		t.Fatalf("mode after n = %v, want modal", m.mode)
 	}
 	view := viewOf(m)
-	for _, want := range []string{"Pull from Skills/", "1 new", "2 overwrite", "0 delete", "[enter] pull"} {
+	for _, want := range []string{"Pull from Skills/", "1 new", "2 overwrite", "0 delete local", "[enter] pull"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("pull modal missing %q:\n%s", want, view)
 		}
+	}
+}
+
+func TestMockPullDeleteConfirmFolderCopyAndKeepLocal(t *testing.T) {
+	m := newListModel(t)
+	// Cursor starts on hallmark/; local-only descendants are
+	// references/typography.md and templates/landing.html.
+	m, _ = press(t, m, "P")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("mode after P = %v, want delete confirm", m.mode)
+	}
+	if len(m.deleteCandidates) != 2 ||
+		m.deleteCandidates[0].path != "hallmark/references/typography.md" ||
+		m.deleteCandidates[1].path != "hallmark/templates/landing.html" {
+		t.Fatalf("delete candidates = %+v, want typography.md and landing.html", m.deleteCandidates)
+	}
+	plain := stripANSIForTest(viewOf(m))
+	for _, want := range []string{
+		"Missing on remote — delete local copy too?",
+		"2 file(s) on this machine but not on remote",
+		"hallmark/references/typography.md",
+		"hallmark/templates/landing.html",
+		"[y] delete local   [n] keep local   [esc] cancel",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("pull delete confirm missing %q:\n%s", want, plain)
+		}
+	}
+	for _, bad := range []string{
+		"Deleted locally", "missing locally but still in remote manifest",
+		"delete on remote", "keep remote",
+		"layout-grids.md", "design-tokens.md", "dashboard.html",
+	} {
+		if strings.Contains(plain, bad) {
+			t.Fatalf("pull delete confirm should not contain %q:\n%s", bad, plain)
+		}
+	}
+	m, _ = press(t, m, "n")
+	if m.mode != modeModal {
+		t.Fatalf("mode after n = %v, want modal", m.mode)
+	}
+	if len(m.confirmedDeletes) != 0 || m.deleteCandidates != nil {
+		t.Fatalf("n left delete state: deletes=%v candidates=%d", m.confirmedDeletes, len(m.deleteCandidates))
+	}
+	if len(m.targets) != 3 {
+		t.Fatalf("pull targets after n = %d, want 3 (2 differs + 1 remote-only)", len(m.targets))
+	}
+	modal := stripANSIForTest(viewOf(m))
+	for _, want := range []string{"Pull from Skills/", "1 new", "2 overwrite", "0 delete local", "[enter] pull", "[esc] cancel"} {
+		if !strings.Contains(modal, want) {
+			t.Fatalf("pull modal missing %q:\n%s", want, modal)
+		}
+	}
+	for _, bad := range []string{"delete remote", "[enter] push", "Pushing"} {
+		if strings.Contains(modal, bad) {
+			t.Fatalf("pull modal should not contain %q:\n%s", bad, modal)
+		}
+	}
+}
+
+func TestMockPullDeleteConfirmEscCancels(t *testing.T) {
+	m := newListModel(t)
+	m, _ = press(t, m, "P")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("mode after P = %v, want delete confirm", m.mode)
+	}
+	m, _ = press(t, m, "esc")
+	if m.mode != modeList {
+		t.Fatalf("mode after esc = %v, want list", m.mode)
+	}
+	if m.statusMsg != "" {
+		t.Fatalf("statusMsg after esc = %q, want empty", m.statusMsg)
+	}
+	if len(m.confirmedDeletes) != 0 || m.deleteCandidates != nil || m.targets != nil {
+		t.Fatalf("esc leaked state: deletes=%v candidates=%d targets=%d", m.confirmedDeletes, len(m.deleteCandidates), len(m.targets))
+	}
+}
+
+func TestMockPullDeleteOnlyFlowReachesResultAndClears(t *testing.T) {
+	m := newListModel(t)
+	target := "hallmark/references/typography.md"
+	found := false
+	for i := 0; i < 200; i++ {
+		if n, ok := m.currentNode(); ok && !n.isDir && n.path == target {
+			found = true
+			break
+		}
+		m, _ = press(t, m, "j")
+	}
+	if !found {
+		t.Fatalf("cursor never reached local-only mock file %s", target)
+	}
+	m, _ = press(t, m, "P")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("mode after P on local-only file = %v, want delete confirm", m.mode)
+	}
+	plain := stripANSIForTest(viewOf(m))
+	for _, want := range []string{
+		"Missing on remote — delete local copy too?",
+		"1 file(s) on this machine but not on remote",
+		target,
+		"[y] delete local   [n] keep local   [esc] cancel",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("pull delete confirm missing %q:\n%s", want, plain)
+		}
+	}
+	m, _ = press(t, m, "y")
+	if m.mode != modeModal {
+		t.Fatalf("mode after y = %v, want modal", m.mode)
+	}
+	modal := stripANSIForTest(viewOf(m))
+	for _, want := range []string{"Pull from Skills/", "0 new", "0 overwrite", "1 delete local", "[enter] pull"} {
+		if !strings.Contains(modal, want) {
+			t.Fatalf("pull modal missing %q:\n%s", want, modal)
+		}
+	}
+	if len(m.targets) != 0 || len(m.confirmedDeletes) != 1 || m.confirmedDeletes[0] != target {
+		t.Fatalf("pull delete-only state targets=%d deletes=%v, want 0/[%s]", len(m.targets), m.confirmedDeletes, target)
+	}
+	m, cmd := press(t, m, "enter")
+	if m.mode != modeProgress {
+		t.Fatalf("mode after enter = %v, want progress", m.mode)
+	}
+	if m.prog.total != 1 || len(m.prog.targets) != 0 || len(m.prog.deletes) != 1 || m.prog.current != target {
+		t.Fatalf("deletion-only mock progress total=%d targets=%d deletes=%v current=%q, want 1/0/[%s]/%s", m.prog.total, len(m.prog.targets), m.prog.deletes, m.prog.current, target, target)
+	}
+	if cmd == nil {
+		t.Fatal("deletion-only mock enter should schedule tick Cmd")
+	}
+	if view := stripANSIForTest(m.progressRender()); !strings.Contains(view, "Pulling") || !strings.Contains(view, target) {
+		t.Fatalf("pull delete-only progress view wrong:\n%s", view)
+	}
+	m, _ = feedTick(t, m)
+	if m.mode != modeResult {
+		t.Fatalf("mode after delete tick = %v, want result", m.mode)
+	}
+	if m.prog.done != 1 || m.prog.failed != 0 {
+		t.Fatalf("after delete tick done=%d failed=%d, want 1/0", m.prog.done, m.prog.failed)
+	}
+	res := stripANSIForTest(viewOf(m))
+	if !strings.Contains(res, "pull done: done 1, failed 0 (mock)") {
+		t.Fatalf("deletion-only mock result view wrong:\n%s", res)
+	}
+	m, _ = press(t, m, "x")
+	if m.mode != modeList {
+		t.Fatalf("mode after result key = %v, want list", m.mode)
+	}
+	if len(m.confirmedDeletes) != 0 || m.deleteCandidates != nil || m.targets != nil || m.resultText != "" || m.prog.current != "" {
+		t.Fatalf("mock result exit leaked state: deletes=%v candidates=%d targets=%d result=%q current=%q", m.confirmedDeletes, len(m.deleteCandidates), len(m.targets), m.resultText, m.prog.current)
+	}
+}
+
+func TestMockPullCombinedDeleteFlowIncludesDeletesInProgress(t *testing.T) {
+	m := newListModel(t)
+	m, _ = press(t, m, "P")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("mode after P = %v, want delete confirm", m.mode)
+	}
+	m, _ = press(t, m, "y")
+	if m.mode != modeModal {
+		t.Fatalf("mode after y = %v, want modal", m.mode)
+	}
+	modal := stripANSIForTest(viewOf(m))
+	for _, want := range []string{"Pull from Skills/", "1 new", "2 overwrite", "2 delete local", "[enter] pull"} {
+		if !strings.Contains(modal, want) {
+			t.Fatalf("combined pull modal missing %q:\n%s", want, modal)
+		}
+	}
+	if len(m.confirmedDeletes) != 2 || len(m.targets) != 3 {
+		t.Fatalf("combined pull state targets=%d deletes=%d, want 3/2", len(m.targets), len(m.confirmedDeletes))
+	}
+	m, cmd := press(t, m, "enter")
+	if m.mode != modeProgress {
+		t.Fatalf("mode after enter = %v, want progress", m.mode)
+	}
+	if m.prog.total != 5 || len(m.prog.targets) != 3 || len(m.prog.deletes) != 2 {
+		t.Fatalf("combined progress total=%d targets=%d deletes=%d, want 5/3/2", m.prog.total, len(m.prog.targets), len(m.prog.deletes))
+	}
+	if m.prog.current != "hallmark/references/design-tokens.md" {
+		t.Fatalf("combined progress current = %q, want first target hallmark/references/design-tokens.md", m.prog.current)
+	}
+	if cmd == nil {
+		t.Fatal("combined mock enter should schedule tick Cmd")
+	}
+	for i := 0; i < 20 && m.mode == modeProgress; i++ {
+		m, _ = feedTick(t, m)
+	}
+	if m.mode != modeResult {
+		t.Fatalf("mode after feeding ticks = %v, want result", m.mode)
+	}
+	if m.prog.done != 5 || m.prog.failed != 0 {
+		t.Fatalf("after combined ticks done=%d failed=%d, want 5/0 (delete slots counted done)", m.prog.done, m.prog.failed)
+	}
+	res := stripANSIForTest(viewOf(m))
+	if !strings.Contains(res, "pull done: done 5, failed 0 (mock)") {
+		t.Fatalf("combined mock result view wrong:\n%s", res)
+	}
+}
+
+func TestMockPullNothingToPull(t *testing.T) {
+	m := newListModel(t)
+	for i := 0; i < 10 && m.root().state.filter != filterSynced; i++ {
+		m, _ = press(t, m, "f")
+	}
+	if m.root().state.filter != filterSynced {
+		t.Fatalf("filter = %s, want synced", m.root().state.filter.label())
+	}
+	for i := 0; i < 20; i++ {
+		if n, ok := m.currentNode(); ok && !n.isDir {
+			break
+		}
+		m, _ = press(t, m, "j")
+	}
+	n, ok := m.currentNode()
+	if !ok || n.isDir || n.status != statusSynced {
+		t.Fatalf("cursor node = %+v, want a synced file", n)
+	}
+	m, _ = press(t, m, "space")
+	if sel := m.selectedFiles(); len(sel) != 1 || sel[0].status != statusSynced {
+		t.Fatalf("selected = %+v, want one synced file", sel)
+	}
+	m, _ = press(t, m, "P")
+	if m.mode != modeList {
+		t.Fatalf("mode after P on synced-only selection = %v, want list", m.mode)
+	}
+	if m.statusMsg != "nothing to pull" {
+		t.Fatalf("statusMsg = %q, want nothing to pull", m.statusMsg)
+	}
+	if m.deleteCandidates != nil || len(m.confirmedDeletes) != 0 || m.targets != nil {
+		t.Fatalf("nothing-to-pull leaked state: candidates=%d deletes=%v targets=%d", len(m.deleteCandidates), m.confirmedDeletes, len(m.targets))
 	}
 }
 
@@ -520,8 +755,8 @@ func TestModalEscCancelsAndKeepsSelection(t *testing.T) {
 	if got := len(m.selectedFiles()); got != selBefore {
 		t.Fatalf("esc cancel changed selection: before=%d after=%d", selBefore, got)
 	}
-	if len(m.remoteDeletes) != 0 || m.deleteCandidates != nil || m.targets != nil {
-		t.Fatalf("esc in modal leaked delete state: deletes=%v candidates=%d targets=%d", m.remoteDeletes, len(m.deleteCandidates), len(m.targets))
+	if len(m.confirmedDeletes) != 0 || m.deleteCandidates != nil || m.targets != nil {
+		t.Fatalf("esc in modal leaked delete state: deletes=%v candidates=%d targets=%d", m.confirmedDeletes, len(m.deleteCandidates), len(m.targets))
 	}
 }
 
