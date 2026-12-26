@@ -17,7 +17,7 @@ A terminal UI that syncs your config folders to Cloudflare R2 — push/pull/diff
 
 ## Installation
 
-Download a binary from [Releases](https://github.com/Knuxy92/r2-sync/releases/latest) — `r2-sync.exe` for Windows, `r2-sync-linux-amd64` for Linux.
+Download a binary from [Releases](https://github.com/Knuxy92/r2-sync/releases/latest) — `r2-sync.exe` for Windows, `r2-sync-linux-amd64.tar.gz` for Linux (or `r2-sync-linux-amd64` then `chmod +x r2-sync-linux-amd64`). Releases are built automatically by GitHub Actions when a `v*` tag is pushed.
 
 Or build it yourself:
 

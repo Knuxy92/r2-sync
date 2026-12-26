@@ -566,3 +566,11 @@ Next: รอผู้ใช้ลอง terminal จริง (ลบไฟล�
 - Main verify: gofmt -l . ว่าง; go vet ./... = 0; go test -count=1 ./... ผ่านทุก package; go build windows + linux ผ่าน
 - UNVERIFIED: จังหวะ progress ตอนลบไฟล์จำนวนมากบน R2 จริง/terminal จริง, -race รันไม่ได้บนเครื่องนี้ (ชดเชย -count=3)
 Next: รอผู้ใช้ลอง Push กรณีลบไฟล์ในเครื่องแล้วดูหน้า progress/ผลลัพธ์
+
+### Round 30 (plan): GitHub Actions CI/CD
+Goal: ให้ push/PR รัน test/check/build อัตโนมัติ และ push tag v* สร้าง GitHub Release พร้อม binary อัตโนมัติ
+Scope in: `.github/workflows/ci-cd.yml` ใหม่, README install note, plan log
+Steps: (1) test matrix ubuntu+windows: gofmt (Linux), go vet, go test -count=1 ./... (2) build matrix windows/amd64 + linux/amd64 (CGO off, trimpath, stripped), อัป artifact; Linux แถม tar.gz รักษา exec bit (3) release job เฉพาะ tag v*: download artifacts, สร้าง SHA256SUMS, สร้าง release ผ่าน gh CLI ด้วย GITHUB_TOKEN (contents: write) + generated notes + install note, prerelease ถ้า tag มี '-'
+Check: workflow valid, run บน master เขียวทุก job (test 2 OS + build 2 target), artifact ครบ; ไม่สร้าง tag/release จริงในรอบนี้
+Must not touch: app source, .env, tags/releases เดิม
+Status: implement + push -> watch CI
