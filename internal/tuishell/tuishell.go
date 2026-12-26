@@ -2468,27 +2468,88 @@ func (m Model) modalCounts() (newN int, newSize int64, overN int, overSize int64
 func (m Model) deleteConfirmRender() string {
 	w := m.effectiveWidth()
 	n := len(m.deleteCandidates)
-	lines := []string{
-		m.headerLine(),
-		"",
-		truncateRunes("Deleted locally — delete from remote too?", w),
-		truncateRunes(fmt.Sprintf("%d file(s) missing locally but still in remote manifest", n), w),
-		"",
+	warnStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("3"))
+	dangerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("1"))
+
+	title := "Deleted locally — delete from remote too?"
+	titlePlain := "  ! " + title
+	titleLine := truncateRunes(titlePlain, w)
+	if runeLen(titlePlain) <= w {
+		titleLine = "  " + dangerStyle.Render("!") + " " + warnStyle.Render(title)
 	}
+	count := fmt.Sprintf("%d file(s) missing locally but still in remote manifest", n)
+	countPlain := "    " + count
+	countLine := truncateRunes(countPlain, w)
+	if runeLen(countPlain) <= w {
+		countLine = "    " + styleBlue.Render(count)
+	}
+
+	lines := []string{m.headerLine(), "", titleLine, countLine, ""}
+
 	const maxShown = 8
+	totalW := w
+	if totalW > 74 {
+		totalW = 74
+	}
+	innerW := totalW - 2
+	if innerW < 12 {
+		innerW = 12
+	}
+	leftPad := 0
+	if w > totalW {
+		leftPad = (w - totalW) / 2
+	}
+	pad := strings.Repeat(" ", leftPad)
+	border := func(s string) string { return styleYellow.Render(s) }
+	boxLine := func(plain, styled string) string {
+		if runeLen(plain) > innerW {
+			plain = truncateRunes(plain, innerW)
+			styled = plain
+		}
+		spaces := innerW - runeLen(plain)
+		if spaces < 0 {
+			spaces = 0
+		}
+		return pad + border("│") + styled + strings.Repeat(" ", spaces) + border("│")
+	}
+
+	lines = append(lines, pad+border("┌"+strings.Repeat("─", innerW)+"┐"))
 	for i, f := range m.deleteCandidates {
 		if i >= maxShown {
 			break
 		}
-		lines = append(lines, truncateRunes("  "+stripTerminalControl(f.path), w))
+		path := stripTerminalControl(f.path)
+		plain := "  " + path
+		styled := plain
+		if runeLen(plain) <= innerW {
+			if slash := strings.LastIndex(path, "/"); slash >= 0 {
+				styled = "  " + styleGray.Render(path[:slash+1]) + styleBold.Render(path[slash+1:])
+			} else {
+				styled = "  " + styleBold.Render(path)
+			}
+		}
+		lines = append(lines, boxLine(plain, styled))
 	}
 	if n > maxShown {
-		lines = append(lines, truncateRunes(fmt.Sprintf("  ... and %d more", n-maxShown), w))
+		overflow := fmt.Sprintf("  ... and %d more", n-maxShown)
+		plain := truncateRunes(overflow, innerW)
+		styled := plain
+		if runeLen(overflow) <= innerW {
+			styled = "  " + styleGray.Render(fmt.Sprintf("... and %d more", n-maxShown))
+		}
+		lines = append(lines, boxLine(plain, styled))
 	}
-	lines = append(lines,
-		"",
-		truncateRunes("[y] delete on remote   [n] keep remote   [esc] cancel", w),
-	)
+	lines = append(lines, pad+border("└"+strings.Repeat("─", innerW)+"┘"))
+
+	footerPlain := "[y] delete on remote   [n] keep remote   [esc] cancel"
+	footerLine := truncateRunes("  "+footerPlain, w)
+	if runeLen("  "+footerPlain) <= w {
+		footerLine = "  " +
+			dangerStyle.Render("[y] delete on remote") + "   " +
+			styleGreen.Render("[n] keep remote") + "   " +
+			styleGray.Render("[esc] cancel")
+	}
+	lines = append(lines, "", footerLine)
 	return strings.Join(lines, "\n")
 }
 
