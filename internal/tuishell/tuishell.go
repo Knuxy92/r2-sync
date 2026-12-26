@@ -234,6 +234,7 @@ type setupFieldState struct {
 type progressState struct {
 	action  actionKind
 	targets []*node
+	deletes []string
 	total   int
 	idx     int
 	done    int
@@ -1217,15 +1218,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resultText = fmt.Sprintf("%s done: done %d, failed %d (mock)", m.prog.action.verbLower(), m.prog.done, m.prog.failed)
 			return m, nil
 		}
-		f := m.prog.targets[m.prog.idx]
-		m.prog.idx++
-		if strings.Contains(f.name, "lottie") {
-			m.prog.failed++
+		if m.prog.idx < len(m.prog.targets) {
+			f := m.prog.targets[m.prog.idx]
+			if strings.Contains(f.name, "lottie") {
+				m.prog.failed++
+			} else {
+				m.prog.done++
+			}
 		} else {
 			m.prog.done++
 		}
+		m.prog.idx++
 		if m.prog.idx < m.prog.total {
-			m.prog.current = m.prog.targets[m.prog.idx].path
+			if m.prog.idx < len(m.prog.targets) {
+				m.prog.current = m.prog.targets[m.prog.idx].path
+			} else if d := m.prog.idx - len(m.prog.targets); d < len(m.prog.deletes) {
+				m.prog.current = m.prog.deletes[d]
+			} else {
+				m.prog.current = ""
+			}
 			return m, tickCmd()
 		}
 		m.mode = modeResult
@@ -2002,9 +2013,15 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "enter":
 			m.mode = modeProgress
-			m.prog = progressState{action: m.action, targets: m.targets, total: len(m.targets)}
-			if m.prog.total > 0 {
+			deletes := []string(nil)
+			if m.action == actionPush && len(m.remoteDeletes) > 0 {
+				deletes = append(deletes, m.remoteDeletes...)
+			}
+			m.prog = progressState{action: m.action, targets: m.targets, deletes: deletes, total: len(m.targets) + len(deletes)}
+			if len(m.targets) > 0 {
 				m.prog.current = m.targets[0].path
+			} else if len(deletes) > 0 {
+				m.prog.current = deletes[0]
 			}
 			if m.isMock() || m.backend == nil {
 				return m, tickCmd()
@@ -2622,17 +2639,50 @@ func (m Model) modalRender() string {
 	return strings.Join(lines, "\n")
 }
 
+const progressBarWidth = 16
+
+// renderProgressBar draws a fixed-width bar with block shades: █ for
+// completed cells, ▒/▓ for the boundary cell and ░ for remaining cells.
+func renderProgressBar(processed, total, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if total <= 0 || processed <= 0 {
+		return styleGray.Render(strings.Repeat("░", width))
+	}
+	if processed >= total {
+		return styleGreen.Render(strings.Repeat("█", width))
+	}
+	scaled := processed * width
+	full := scaled / total
+	rem := scaled % total
+	if full > width {
+		full = width
+	}
+	var b strings.Builder
+	used := 0
+	if full > 0 {
+		b.WriteString(styleGreen.Render(strings.Repeat("█", full)))
+		used = full
+	}
+	if rem > 0 && full < width {
+		ch := "▒"
+		if rem*2 >= total {
+			ch = "▓"
+		}
+		b.WriteString(styleYellow.Render(ch))
+		used++
+	}
+	if rest := width - used; rest > 0 {
+		b.WriteString(styleGray.Render(strings.Repeat("░", rest)))
+	}
+	return b.String()
+}
+
 func (m Model) progressRender() string {
 	w := m.effectiveWidth()
 	processed := m.prog.done + m.prog.failed
-	filled := 0
-	if m.prog.total > 0 {
-		filled = processed * 16 / m.prog.total
-	}
-	if filled > 16 {
-		filled = 16
-	}
-	bar := strings.Repeat("#", filled) + strings.Repeat("-", 16-filled)
+	bar := renderProgressBar(processed, m.prog.total, progressBarWidth)
 	failedText := fmt.Sprintf("%d failed", m.prog.failed)
 	if m.prog.failed > 0 {
 		failedText = styleRed.Render(failedText)
@@ -2984,22 +3034,12 @@ func (m Model) shareProgressRender() string {
 	if base == "" || base == "." || base == "/" {
 		base = stripTerminalControl(m.sharePath)
 	}
-	filled := 0
-	if m.shareTotal > 0 {
-		filled = m.shareDone * 16 / m.shareTotal
-	}
-	if filled > 16 {
-		filled = 16
-	}
-	if filled < 0 {
-		filled = 0
-	}
-	bar := strings.Repeat("#", filled) + strings.Repeat("-", 16-filled)
+	bar := renderProgressBar(m.shareDone, m.shareTotal, progressBarWidth)
 	lines := []string{
 		styleBold.Render("r2-sync"),
 		"",
 		styleBold.Render(truncateRunes("Sharing "+base, w)),
-		truncateRunes(fmt.Sprintf("  [%s]  %d/%d", bar, m.shareDone, m.shareTotal), w),
+		ansi.Truncate(fmt.Sprintf("  [%s]  %d/%d", bar, m.shareDone, m.shareTotal), w, "…"),
 	}
 	if m.shareRelPath != "" {
 		lines = append(lines, truncateRunes("  "+stripTerminalControl(m.shareRelPath), w))

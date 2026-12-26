@@ -897,8 +897,8 @@ func TestDeleteOnlyPushRealReachesDoneAndClears(t *testing.T) {
 	if m.mode != modeProgress {
 		t.Fatalf("mode after enter = %v, want progress", m.mode)
 	}
-	if m.prog.total != 0 || len(m.targets) != 0 {
-		t.Fatalf("deletion-only progress total=%d targets=%d, want 0/0", m.prog.total, len(m.targets))
+	if m.prog.total != 1 || len(m.targets) != 0 || len(m.prog.deletes) != 1 || m.prog.deletes[0] != "gone.txt" {
+		t.Fatalf("deletion-only progress total=%d targets=%d deletes=%v, want 1/0/[gone.txt]", m.prog.total, len(m.targets), m.prog.deletes)
 	}
 	if m.opCmd == nil || m.readerCmd == nil {
 		t.Fatal("deletion-only push did not start op/reader Cmds")

@@ -558,3 +558,11 @@ Plan status: รอผู้ใช้ Approve ก่อน dispatch
 - UNVERIFIED: การลบ/eventual consistency บน R2 จริง (เทสต์ใช้ remote.Fake เท่านั้น), terminal จริง (paint หน้า delete confirm/คีย์), -race รันไม่ได้บนเครื่องนี้ (ชดเชย -count=3)
 - Notes: MockBackend.Push คืน Deleted = len(deletes) แต่ result screen ของ mock ยังเป็นข้อความ mock เดิม; orphan cleanup เป็น best-effort หลัง manifest commit และไม่ทำให้ Push ล้มเหลวถ้า delete object พลาด; PushWithProgressSubset เดิมไม่ลบอะไร
 Next: รอผู้ใช้ลอง terminal จริง (ลบไฟล์ในเครื่องแล้วกด p -> y -> enter) และรายงานหากหน้า confirm/ผลลัพธ์ไม่ตรง
+
+### Round 29 ผล: แก้ progress ตอนลบ remote-only ไม่แสดงจำนวน + เปลี่ยน progress bar เป็น ░▒▓█ (main-verified PASS)
+- Engine (internal/syncengine): pushParallel total = จำนวน upload + จำนวน effective deletes; หลัง manifest Put สำเร็จ cleanupDeletedObjects ไล่ deleted entries ตามลำดับ plan: ลบ orphan object best-effort ต่อ SHA ผ่าน Deleter (timeout เดิม 10s, error ignore) แล้วเรียก onDeleted(e) ทุก entry (รวมกรณี Deleter nil / SHA ยังถูกอ้าง / timeout) -> state.recordSuccess ส่ง ProgressEvent Total รวม deletes, Done เพิ่มต่อเนื่องไม่ซ้ำ, RelPath = path ที่ลบ; cancel/error ก่อนเขียน manifest ไม่มี delete event; legacy wrapper/sequential คงเดิม
+- TUI (internal/tuishell): progressState.deletes; ตอนกด Enter ใน modal ตั้ง prog.total = len(targets)+len(remoteDeletes) และ current ชี้ delete path แรกถ้าไม่มี upload; tickMsg mock แยกช่อง delete (นับ done++ เสมอ ไม่นับ failed แม้ชื่อมี lottie); renderProgressBar(processed,total,width=16) ใช้ ░ ว่าง/█ เต็ม + partial ▒ หรือ ▓ ตามเศษ (สีเขียว/เหลือง/เทา) ใช้ทั้ง progress Push/Pull และ shareProgressRender (ตัดบรรทัดด้วย ansi.Truncate)
+- Tests: syncengine (delete events Total/Done/RelPath, combined upload+delete, nil deleter, canceled ctx), tuishell (mock delete-only total=1, bar shades table, progress/share ใช้ block bar), backend (DTO delete event), อัปเดตเทสต์เดิมที่คาด total ไม่รวม delete
+- Main verify: gofmt -l . ว่าง; go vet ./... = 0; go test -count=1 ./... ผ่านทุก package; go build windows + linux ผ่าน
+- UNVERIFIED: จังหวะ progress ตอนลบไฟล์จำนวนมากบน R2 จริง/terminal จริง, -race รันไม่ได้บนเครื่องนี้ (ชดเชย -count=3)
+Next: รอผู้ใช้ลอง Push กรณีลบไฟล์ในเครื่องแล้วดูหน้า progress/ผลลัพธ์

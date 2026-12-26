@@ -461,18 +461,21 @@ func TestMockDeleteOnlyFlowReachesResultAndClears(t *testing.T) {
 	if m.mode != modeProgress {
 		t.Fatalf("mode after enter = %v, want progress", m.mode)
 	}
-	if m.prog.total != 0 || len(m.targets) != 0 {
-		t.Fatalf("deletion-only mock progress total=%d targets=%d, want 0/0", m.prog.total, len(m.targets))
+	if m.prog.total != 1 || len(m.targets) != 0 || len(m.prog.deletes) != 1 {
+		t.Fatalf("deletion-only mock progress total=%d targets=%d deletes=%d, want 1/0/1", m.prog.total, len(m.targets), len(m.prog.deletes))
 	}
 	if cmd == nil {
 		t.Fatal("deletion-only mock enter should schedule tick Cmd")
 	}
 	m, _ = feedTick(t, m)
 	if m.mode != modeResult {
-		t.Fatalf("mode after tick with total 0 = %v, want result", m.mode)
+		t.Fatalf("mode after delete tick = %v, want result", m.mode)
+	}
+	if m.prog.done != 1 || m.prog.failed != 0 {
+		t.Fatalf("after delete tick done=%d failed=%d, want 1/0", m.prog.done, m.prog.failed)
 	}
 	res := stripANSIForTest(viewOf(m))
-	if !strings.Contains(res, "push done") || !strings.Contains(res, "(mock)") {
+	if !strings.Contains(res, "push done: done 1, failed 0 (mock)") {
 		t.Fatalf("deletion-only mock result view wrong:\n%s", res)
 	}
 	m, _ = press(t, m, "x")
@@ -590,6 +593,9 @@ func TestProgressCompletesWithDeterministicLottieFailure(t *testing.T) {
 	}
 	if m.prog.done == 0 {
 		t.Fatal("done should be > 0")
+	}
+	if got := m.prog.done + m.prog.failed; got != m.prog.total {
+		t.Fatalf("processed=%d, want total=%d (deletes included in mock progress)", got, m.prog.total)
 	}
 	if view := viewOf(m); !strings.Contains(view, "failed 1") {
 		t.Fatalf("result should show failed count:\n%s", view)
@@ -973,5 +979,61 @@ func TestHomeDragDropHintNarrowWidthNoOverflow(t *testing.T) {
 				t.Fatalf("width %d: line rune width %d > %d: %q\nfull view:\n%s", width, n, limit, plain, view)
 			}
 		}
+	}
+}
+
+func TestRenderProgressBarBlockShades(t *testing.T) {
+	cases := []struct {
+		processed, total, width int
+		want                    string
+	}{
+		{0, 10, 16, strings.Repeat("░", 16)},
+		{10, 10, 16, strings.Repeat("█", 16)},
+		{0, 0, 16, strings.Repeat("░", 16)},
+		{-5, 10, 16, strings.Repeat("░", 16)},
+		{99, 10, 16, strings.Repeat("█", 16)},
+		{5, 10, 16, strings.Repeat("█", 8) + strings.Repeat("░", 8)},
+		{1, 64, 16, "▒" + strings.Repeat("░", 15)},
+		{1, 32, 16, "▓" + strings.Repeat("░", 15)},
+		{17, 32, 16, strings.Repeat("█", 8) + "▓" + strings.Repeat("░", 7)},
+	}
+	for _, c := range cases {
+		got := stripANSIForTest(renderProgressBar(c.processed, c.total, c.width))
+		if got != c.want {
+			t.Errorf("renderProgressBar(%d,%d,%d) = %q, want %q", c.processed, c.total, c.width, got, c.want)
+		}
+	}
+	if got := stripANSIForTest(renderProgressBar(1, 2, 0)); got != "" {
+		t.Errorf("renderProgressBar width 0 = %q, want empty", got)
+	}
+	for _, p := range []int{1, 3, 7, 15, 31} {
+		got := stripANSIForTest(renderProgressBar(p, 32, 16))
+		if n := len([]rune(got)); n != 16 {
+			t.Errorf("bar width = %d, want 16 (%q)", n, got)
+		}
+		for _, r := range got {
+			if !strings.ContainsRune("░▒▓█", r) {
+				t.Errorf("bar contains %q outside block shades: %q", r, got)
+			}
+		}
+	}
+}
+
+func TestProgressAndShareRenderUseBlockBar(t *testing.T) {
+	m := newListModel(t)
+	m.mode = modeProgress
+	m.prog = progressState{action: actionPush, total: 4, done: 2, current: "a.txt"}
+	view := stripANSIForTest(m.progressRender())
+	if !strings.Contains(view, "Pushing  ["+strings.Repeat("█", 8)+strings.Repeat("░", 8)+"]  2/4") {
+		t.Fatalf("progress view missing block bar 2/4:\n%s", view)
+	}
+
+	m.sharePath = "a.txt"
+	m.shareRelPath = "sub/a.txt"
+	m.shareDone = 1
+	m.shareTotal = 2
+	sview := stripANSIForTest(m.shareProgressRender())
+	if !strings.Contains(sview, "["+strings.Repeat("█", 8)+strings.Repeat("░", 8)+"]  1/2") {
+		t.Fatalf("share progress view missing block bar 1/2:\n%s", sview)
 	}
 }

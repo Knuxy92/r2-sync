@@ -45,6 +45,7 @@ TUI ซิงก์โฟลเดอร์ตั้งค่าขึ้น/ล
 - `[esc] cancel` ยกเลิกโดยไม่มีอะไรเปลี่ยน
 - ค่าเริ่มต้นคือไม่ลบ: ลบได้เฉพาะเมื่อเลือก `[y] delete on remote` แล้วกด `Enter` ในหน้า Push confirm และลบเฉพาะ remote-only ในขอบเขตที่เลือก ไฟล์อื่นไม่กระทบ ส่วน object ที่ยังมี entry อื่นใน manifest อ้าง SHA เดียวกันจะถูกเก็บไว้; Pull ไม่ลบไฟล์; การลบ object ที่ไม่มี entry อ้างถึง (orphan cleanup) เป็นแบบ best-effort ต่อ SHA
 - ข้อความผลลัพธ์ Push แสดง `push done: uploaded X, deleted Y, failed Z`
+- หน้าจอ progress ของ Push นับรวมรายการที่จะลบ (total = upload + delete) และแสดง path ที่กำลังลบทีละรายการหลังเขียน manifest สำเร็จ; แถบ progress ใช้บล็อก `░▒▓█` (เขียว=เสร็จ, เหลือง=บางส่วน, เทา=ว่าง) ทั้งหน้า Push และ Share
 - `q` ออก | สถานะ: synced / differs / local-only / remote-only, `MISSING-OBJ` = manifest ชี้ object ที่หาย
 
 ## ข้อจำกัด MVP (รู้ก่อนใช้)

@@ -474,22 +474,37 @@ func orphanObjectKeys(prefix string, deleted []PlanEntry, final []ManifestEntry)
 	return keys
 }
 
-// cleanupOrphanObjects best-effort deletes orphaned object keys after the
-// manifest Put succeeded. It runs on a bounded context detached from ctx
-// cancellation (matching share cleanup) so cleanup still finishes when
-// ctx is cancelled right after the manifest write; delete errors are
-// ignored because the manifest is already committed.
-func cleanupOrphanObjects(ctx context.Context, deleter remote.Deleter, keys []string) {
-	if deleter == nil || len(keys) == 0 {
-		return
+// cleanupDeletedObjects best-effort deletes the objects of deleted
+// manifest entries that are not referenced by the final merged manifest,
+// then invokes onDeleted for every deleted entry in plan order. It runs
+// only after the manifest Put succeeded; the delete context is bounded
+// and detached from ctx cancellation (matching share cleanup), and delete
+// errors are ignored because the manifest is already committed.
+func cleanupDeletedObjects(ctx context.Context, prefix string, deleter remote.Deleter, deleted []PlanEntry, final []ManifestEntry, onDeleted func(PlanEntry)) {
+	orphans := make(map[string]bool)
+	for _, key := range orphanObjectKeys(prefix, deleted, final) {
+		orphans[key] = true
 	}
-	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	for _, key := range keys {
-		if dctx.Err() != nil {
-			return
+	var dctx context.Context
+	var cancel context.CancelFunc
+	if deleter != nil && len(orphans) > 0 {
+		dctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+	}
+	attempted := make(map[string]bool)
+	for _, e := range deleted {
+		if dctx != nil && dctx.Err() == nil {
+			if sha, err := normalizeSHA256(e.RemoteSHA256); err == nil {
+				key := objectKey(prefix, sha)
+				if orphans[key] && !attempted[sha] {
+					attempted[sha] = true
+					_ = deleter.Delete(dctx, key)
+				}
+			}
 		}
-		_ = deleter.Delete(dctx, key)
+		if onDeleted != nil {
+			onDeleted(e)
+		}
 	}
 }
 
@@ -532,7 +547,8 @@ func (s *Syncer) PushWithProgressSubset(ctx context.Context, plan Plan, only map
 // deletes its object when no entry of the final merged manifest still
 // references that SHA-256 and the remote implements remote.Deleter.
 // Cleanup uses a bounded context independent of ctx cancellation and its
-// errors never fail the Push.
+// errors never fail the Push. Progress Total includes honored deletes and
+// one success event per deleted entry is reported after the manifest Put.
 func (s *Syncer) PushWithProgressSubsetDelete(ctx context.Context, plan Plan, only map[string]bool, deletes map[string]bool, onProgress func(ProgressEvent)) (Result, error) {
 	return s.push(ctx, plan, only, deletes, onProgress, true)
 }
@@ -959,7 +975,8 @@ type parallelPushJob struct {
 // uses the same rules as the sequential push. deletes filters to
 // remote-only plan entries; those entries skip the missing-object check,
 // are dropped from the manifest, and their orphaned objects are cleaned
-// up best-effort after the manifest Put succeeds.
+// up best-effort after the manifest Put succeeds, with one progress event
+// per deleted entry (Total includes uploads plus honored deletes).
 func (s *Syncer) pushParallel(ctx context.Context, plan Plan, only map[string]bool, deletes map[string]bool, onProgress func(ProgressEvent)) (Result, error) {
 	if err := s.checkRemote(); err != nil {
 		return Result{}, err
@@ -967,7 +984,7 @@ func (s *Syncer) pushParallel(ctx context.Context, plan Plan, only map[string]bo
 	prefix := plan.Root.RemotePrefix
 	effDeletes, deleted := effectiveDeletes(plan, deletes)
 	inSubset := func(e PlanEntry) bool { return only == nil || only[e.RelPath] }
-	total := 0
+	total := len(deleted)
 	for _, e := range plan.Entries {
 		if isPushActionable(e) && inSubset(e) {
 			total++
@@ -1089,16 +1106,18 @@ func (s *Syncer) pushParallel(ctx context.Context, plan Plan, only map[string]bo
 	if err != nil {
 		return state.result(), err
 	}
-	result := state.result()
-	result.Deleted = len(deleted)
-	result.Written = 1
 	if len(deleted) > 0 {
 		var deleter remote.Deleter
 		if d, ok := s.Remote.(remote.Deleter); ok {
 			deleter = d
 		}
-		cleanupOrphanObjects(ctx, deleter, orphanObjectKeys(prefix, deleted, final))
+		cleanupDeletedObjects(ctx, prefix, deleter, deleted, final, func(e PlanEntry) {
+			state.recordSuccess(e.RelPath, total, onProgress, 0, 0, 0)
+		})
 	}
+	result := state.result()
+	result.Deleted = len(deleted)
+	result.Written = 1
 	return result, nil
 }
 

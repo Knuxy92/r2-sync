@@ -2046,8 +2046,8 @@ func TestPushWithProgressSubsetDeleteRemovesRemoteOnlyAndOrphanObject(t *testing
 	if res.Deleted != 1 || res.Uploaded != 0 || res.Failed != 0 || res.Written != 1 {
 		t.Errorf("Result = %+v, want Deleted=1 Uploaded=0 Failed=0 Written=1", res)
 	}
-	if len(events) != 0 {
-		t.Errorf("events = %+v, want none (remote-only delete is not an upload)", events)
+	if len(events) != 1 || events[0].RelPath != "b.txt" || events[0].Done != 1 || events[0].Total != 1 || events[0].Failed != 0 || events[0].Err != nil {
+		t.Errorf("events = %+v, want one success event for b.txt (Done=1 Total=1)", events)
 	}
 
 	m, err := s.LoadManifest(ctx, "Skills/")
@@ -2187,12 +2187,24 @@ func TestPushWithProgressSubsetDeleteKeepsSharedSHAAndDeletesOrphan(t *testing.T
 		t.Fatalf("gone-unique.txt status = %q, want remote-only", e.Status)
 	}
 
-	res, err := s.PushWithProgressSubsetDelete(ctx, plan2, nil, map[string]bool{"gone-shared.txt": true, "gone-unique.txt": true}, nil)
+	rec := &eventRecorder{}
+	res, err := s.PushWithProgressSubsetDelete(ctx, plan2, nil, map[string]bool{"gone-shared.txt": true, "gone-unique.txt": true}, rec.record)
 	if err != nil {
 		t.Fatalf("push delete: %v", err)
 	}
 	if res.Deleted != 2 || res.Uploaded != 0 || res.Written != 1 {
 		t.Errorf("Result = %+v, want Deleted=2 Uploaded=0 Written=1", res)
+	}
+	events := rec.all()
+	if len(events) != 2 {
+		t.Fatalf("events = %+v, want 2 delete events", events)
+	}
+	assertEventDoneSet(t, events, 2)
+	byRel := eventsByPath(events)
+	for _, rel := range []string{"gone-shared.txt", "gone-unique.txt"} {
+		if ev, ok := byRel[rel]; !ok || ev.Err != nil || ev.Failed != 0 {
+			t.Errorf("event for %s = %+v (found=%v), want success", rel, ev, ok)
+		}
 	}
 	m, err := s.LoadManifest(ctx, "Skills/")
 	if err != nil {
@@ -2445,12 +2457,12 @@ func TestPushWithProgressSubsetDeleteCombinedUploadAndDelete(t *testing.T) {
 		t.Errorf("Result = %+v, want Uploaded=2 Deleted=1 Failed=0 Written=1", res)
 	}
 	events := rec.all()
-	if len(events) != 2 {
-		t.Fatalf("events = %+v, want 2 upload events", events)
+	if len(events) != 3 {
+		t.Fatalf("events = %+v, want 3 events (2 uploads + 1 delete)", events)
 	}
-	assertEventDoneSet(t, events, 2)
+	assertEventDoneSet(t, events, 3)
 	byRel := eventsByPath(events)
-	for _, rel := range []string{"diff.txt", "new.txt"} {
+	for _, rel := range []string{"diff.txt", "new.txt", "gone.txt"} {
 		if ev, ok := byRel[rel]; !ok || ev.Err != nil {
 			t.Errorf("event for %s = %+v (found=%v), want success", rel, ev, ok)
 		}
@@ -2592,12 +2604,18 @@ func TestPushWithProgressSubsetDeleteNilDeleterRemote(t *testing.T) {
 		t.Fatalf("diff v2: %v", err)
 	}
 
-	res, err := s.PushWithProgressSubsetDelete(ctx, plan2, nil, map[string]bool{"gone.txt": true}, nil)
+	var events []ProgressEvent
+	res, err := s.PushWithProgressSubsetDelete(ctx, plan2, nil, map[string]bool{"gone.txt": true}, func(ev ProgressEvent) {
+		events = append(events, ev)
+	})
 	if err != nil {
 		t.Fatalf("push delete without Deleter: %v", err)
 	}
 	if res.Deleted != 1 || res.Written != 1 {
 		t.Errorf("Result = %+v, want Deleted=1 Written=1", res)
+	}
+	if len(events) != 1 || events[0].RelPath != "gone.txt" || events[0].Done != 1 || events[0].Total != 1 || events[0].Failed != 0 || events[0].Err != nil {
+		t.Errorf("events = %+v, want one success event for gone.txt without Deleter", events)
 	}
 	m, err := s.LoadManifest(ctx, "Skills/")
 	if err != nil {
@@ -2612,21 +2630,31 @@ func TestPushWithProgressSubsetDeleteNilDeleterRemote(t *testing.T) {
 	}
 }
 
-func TestCleanupOrphanObjectsNilDeleterAndCancelledContext(t *testing.T) {
+func TestCleanupDeletedObjectsNilDeleterAndCancelledContext(t *testing.T) {
 	ctx := context.Background()
-	// nil deleter: no panic, no work.
-	cleanupOrphanObjects(ctx, nil, []string{"Skills/objects/" + strings.Repeat("a", 64)})
+	sha := strings.Repeat("b", 64)
+	entry := PlanEntry{RelPath: "gone.txt", RemoteSHA256: sha}
+	// nil deleter: no panic, no delete, but each entry is still reported.
+	reported := 0
+	cleanupDeletedObjects(ctx, "Skills/", nil, []PlanEntry{entry}, nil, func(PlanEntry) { reported++ })
+	if reported != 1 {
+		t.Errorf("reported = %d, want 1 with nil deleter", reported)
+	}
 
 	fake := remote.NewFake()
-	key := "Skills/objects/" + strings.Repeat("b", 64)
+	key := "Skills/objects/" + sha
 	if err := fake.Put(ctx, key, strings.NewReader("orphan"), 6); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
-	cleanupOrphanObjects(cctx, fake, []string{key})
+	reported = 0
+	cleanupDeletedObjects(cctx, "Skills/", fake, []PlanEntry{entry}, nil, func(PlanEntry) { reported++ })
 	if _, err := fake.Get(ctx, key); !errors.Is(err, remote.ErrNotExist) {
 		t.Errorf("object Get err = %v, want ErrNotExist (cleanup must ignore cancelled ctx)", err)
+	}
+	if reported != 1 {
+		t.Errorf("reported = %d, want 1 on cancelled parent ctx", reported)
 	}
 }
 

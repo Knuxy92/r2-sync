@@ -749,8 +749,8 @@ func TestBackendPushWithDeletesRemovesRemoteOnly(t *testing.T) {
 	if res.Deleted != 1 || res.Uploaded != 0 || res.Failed != 0 {
 		t.Errorf("Push result = %+v, want Deleted=1 Uploaded=0 Failed=0", res)
 	}
-	if len(events) != 0 {
-		t.Errorf("events = %+v, want none for deletion-only Push", events)
+	if len(events) != 1 || events[0].RelPath != "sub/b.txt" || events[0].Done != 1 || events[0].Total != 1 || events[0].Failed != 0 || events[0].Err != "" {
+		t.Errorf("events = %+v, want one success event for sub/b.txt", events)
 	}
 
 	after, err := syncer.LoadManifest(ctx, "Skills/")
