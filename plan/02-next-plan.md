@@ -163,3 +163,6 @@ Success criteria: กด P บนเครื่องที่มีแต่ l
 ต้องไม่แตะ: .env จริง, home จริง, R2 จริง, remote/manifest ใน Pull, Push delete safety เดิม, validate manifest/tee-verify/cancel rules เดิม
 Plan status: รอผู้ใช้ Approve ก่อน dispatch
 Plan status: DONE/PASS (main-verified Round 31) — ดูผลละเอียดใน loop-log.md
+
+## Round 32 — Click-to-copy Linux fix (native clipboard + OSC52 fallback + wider click hit area)
+Plan status: DONE/PASS (main-verified Round 32) — รายละเอียด/ผลใน plan/loop-log.md (Round 32)

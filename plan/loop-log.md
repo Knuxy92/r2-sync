@@ -619,3 +619,24 @@ Plan status: รอผู้ใช้ Approve ก่อน dispatch
 - Main re-verify: gofmt -l . ว่าง; go vet ./... = 0; go test -count=1 ./... ผ่านทุก package; go test -count=3 ./internal/syncengine ./internal/tuishell ./cmd/r2-sync ผ่าน; go build windows/linux = 0; git diff --check ผ่าน
 - UNVERIFIED: R2 จริง/terminal จริง, -race รันไม่ได้บนเครื่องนี้
 Next: ตรวจ/แก้ปัญหา Click to Copy บน Linux Ubuntu (OSC 52 อาจไม่รองรับใน terminal + ยังไม่มี native clipboard fallback)
+### Round 32 แผน: Click-to-copy บน Ubuntu (native clipboard + OSC52 fallback + คลิกทั้งบรรทัด)
+Goal: แก้ปัญหา share link กดคลิกแล้วไม่ติด clipboard บน Linux Ubuntu — เดิมใช้ tea.SetClipboard (OSC52 อย่างเดียว) ซึ่ง terminal จำนวนมากไม่รองรับ แต่ UI ขึ้น Copied ทันที; และพื้นที่คลิกเดิมครอบเฉพาะชื่อไฟล์
+Scope in: internal/clipboard ใหม่ (stdlib os/exec), internal/tuishell (copy async + fallback + ขยาย hit area + ข้อความสถานะตรงจริง), เทสต์, README.md, plan/usage.md
+Scope out: share upload/presign, revoke, keys อื่น, config/engine, ไม่แตะค่า URL ใน clipboard log
+Steps:
+1) internal/clipboard: Candidates(goos,getenv) เรียง wl-copy (Wayland), xclip -selection clipboard -in, xsel --clipboard --input (X11), WSL clip.exe, windows clip, darwin pbcopy; WriteContext ลองทีละตัวผ่าน LookPath + exec.CommandContext stdin=ข้อความ timeout 2s, ข้ามตัวไม่มี/พัง, คืนชื่อ tool ที่สำเร็จ; ErrNoTool พร้อม hint ติดตั้ง; error ห้ามมี URL/secret; เทสต์ด้วย injectable runner
+2) tuishell: เพิ่ม writeClipboard injectable, shareCopyDoneMsg{seq,method,err}; copyShareLink ตั้ง copying แล้วรัน writer async; สำเร็จ -> Copied — paste it anywhere + Link copied; พัง -> fallback tea.SetClipboard + ข้อความ Copy sent via terminal + hint tool ที่ขาด (ไม่หลอกว่า paste ได้); reset state ทุกจุด start/done/delete/esc/revoke; ขยาย click เป็นทั้งบรรทัด Link ภายในความกว้างที่มองเห็น; เทสต์ click/copy เดิมปรับเป็น async + เพิ่ม fallback/คลิกต้นบรรทัด/นอกช่วง
+3) Docs + plan log; ตรวจ gofmt/vet/go test ./... + -count=3 + build win/linux; commit แยกก้อน + push
+Check: go test ./... ผ่าน; ไม่มีเทสต์แตะ clipboard จริง; error ข้อความไม่ leak URL; OSC52 ยังเป็น fallback
+Risks/rollback: native tool ค้างช้า -> timeout 2s; revert commit
+ต้องไม่แตะ: .env จริง, home จริง, R2 จริง, share security invariants เดิม
+Plan status: APPROVED (ผู้ใช้สั่งแก้ต่อจาก Round 31)
+### Round 32 ผล: Click-to-copy บน Ubuntu (native clipboard + OSC52 fallback + คลิกทั้งบรรทัด) (main-verified PASS)
+- internal/clipboard ใหม่ (stdlib os/exec): Candidates เลือก tool ตาม OS/env — Linux Wayland wl-copy, X11 xclip -selection clipboard -in / xsel --clipboard --input, WSL clip.exe, Windows clip, macOS pbcopy; dedupe; WriteContext ลองทีละตัวผ่าน LookPath + exec.CommandContext stdin=ข้อความ timeout ต่อตัว 2s/รวม 5s ไม่ผ่าน shell, stdout/stderr ทิ้ง, คืนชื่อ tool ที่สำเร็จ; ไม่มี/พังทั้งหมดคืน ErrNoTool พร้อม hint ติดตั้ง (wl-clipboard Wayland / xclip/xsel X11); error ข้อความไม่มี URL/secret; เทสต์ด้วย injectable lookPath/run ครบ (candidates, skip missing, fallback ตัวถัดไป, ผิดพลาดไม่ leak, cancel/timeout)
+- tuishell: copyShareLink เปลี่ยนเป็น async ผ่าน writeClipboard injectable + shareCopyDoneMsg{seq,method,err}; กัน stale seq/mode, กันกดซ้ำระหว่าง copying, reset state ทุกจุด start/done/delete/esc/revoke/confirm; สำเร็จจริงขึ้น ✓ Copied — paste it anywhere + Link copied (native); ถ้าไม่มี tool/เรียกพัง fallback tea.SetClipboard (OSC52) พร้อมข้อความตรงจริง ✓ Copy sent to terminal + คำเตือน Terminal clipboard fallback (OSC 52) — paste may be empty + Clipboard tool: <error ที่ sanitize/ตัด 160> + hint Linux ติดตั้ง tool (ไม่หลอกว่าวางได้); พื้นที่คลิกขยายจากชื่อไฟล์อย่างเดียวเป็นทั้งบรรทัด Link (colStart=0..colEnd visible width), MouseMode เดิมเฉพาะ result
+- เทสต์: ปรับ share_test/share_click_test/round27_test เป็น async + fake writer (ไม่แตะ clipboard จริง), เพิ่ม fallback OSC52, คลิกต้นบรรทัด/ข้ามขอบ, copy ซ้ำระหว่าง copying, stale seq; ปรับ driveToShareResultForTest ให้ inject writer
+- Docs: README.md (คลิกได้ทั้งบรรทัด + ลำดับ native tool/fallback + Troubleshooting Linux ติดตั้ง wl-clipboard/xclip), plan/usage.md sync พฤติกรรม; plan/02-next-plan.md สถานะ DONE/PASS
+- Main re-verify: gofmt -l . ว่าง; go vet ./... = 0; go test -count=1 ./... ผ่านทุก package; go test -count=3 ./internal/clipboard ./internal/tuishell ./cmd/r2-sync ผ่าน; build windows + linux ผ่าน; git diff --check ผ่าน
+- UNVERIFIED: รัน clipboard tool จริงบน Ubuntu/Wayland/X11 และ terminal จริง (เทสต์ใช้ runner จำลอง; unit ครอบเฉพาะ WriteContext จริงตอน ctx ถูก cancel), -race รันไม่ได้บนเครื่องนี้
+- Notes: native tool ต้องติดตั้งในเครื่อง (wl-clipboard/xclip/xsel); WSL ใช้ clip.exe; OSC52 เป็น fallback อย่างเดียวและ UI แจ้งชัดเมื่ออาจวางไม่ได้; release v1.1.0 รอบนี้รวม Round 27–32
+Next: รอผู้ใช้ลองคลิก/c บน Ubuntu กับ tool จริงและรายงาน; ถ้าต้องรองรับ Wayland/X11 เพิ่มเติมดู error ในหน้า Share result ได้จาก Clipboard tool

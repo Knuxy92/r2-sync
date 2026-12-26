@@ -7,7 +7,7 @@ A terminal UI that syncs your config folders to Cloudflare R2 — push/pull/diff
 - **Push / Pull / Diff** per root folder, compared by SHA-256 against a per-prefix manifest. Neither side deletes by default: Push removes remote-only files from remote and from the manifest, and Pull removes local-only copies from this machine, only after explicit confirmation in the delete prompt and the operation modal. Push then cleans up orphaned objects from those deletions whose SHA is no longer referenced by any manifest entry.
 - **Built-in roots:** `Skills/` (`~/.agents/skills`) and `Config/` (`~/.config/opencode`, only `AGENTS.md` and `opencode.jsonc`). Add your own roots via `config.yaml`.
 - **First-run setup on the Welcome screen:** if R2 settings are missing you get a form (secret masked), it writes `.env` for you (0600). No terminal prompts, no secret echoed.
-- **Drag & drop sharing:** drop a file or folder onto the terminal, pick an expiry (1h–7d), get a presigned download link. Sensitive/junk paths (`.env`, `.pem`/`.key`, `node_modules`, `dist`, …) are excluded by policy. Click the link line (or press `c`) to copy it, `d` revokes it.
+- **Drag & drop sharing:** drop a file or folder onto the terminal, pick an expiry (1h–7d), get a presigned download link. Sensitive/junk paths (`.env`, `.pem`/`.key`, `node_modules`, `dist`, …) are excluded by policy. Click anywhere on the link line (or press `c`) to copy it — uses the system clipboard tool (`wl-copy`/`xclip`/`xsel` on Linux, `pbcopy` on macOS, `clip` on Windows) and falls back to terminal OSC 52 with a visible warning if no tool is available — `d` revokes it.
 - **Single static binary**, no runtime dependencies.
 
 ## Requirements
@@ -109,6 +109,7 @@ Details (Thai): [plan/usage.md](./plan/usage.md).
 - **`* R2 disconnected`** — settings are present but the probe failed. Press `s` on the Welcome screen and check the keys.
 - **Program exits with a missing-keys hint** — you ran it without a terminal. Run it in a terminal, or create `.env` / set the environment variables first.
 - **Drag & drop does nothing** — your terminal must support bracketed paste (Windows Terminal, VS Code terminal, iTerm2, …). Otherwise copy the path (`Copy as path` in Explorer) and press `Ctrl+V` in the window.
+- **Copy link does nothing on Ubuntu/Linux** — install a clipboard tool for your session: `sudo apt install wl-clipboard` (Wayland) or `sudo apt install xclip` (X11). Without one the app falls back to terminal OSC 52, which many terminals ignore, and shows a warning instead of claiming success. Clicking anywhere on the `Link:` line or pressing `c` copies.
 - **macOS** — not tested yet.
 
 ## Contributing
