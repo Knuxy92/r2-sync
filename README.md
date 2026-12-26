@@ -4,7 +4,7 @@ A terminal UI that syncs your config folders to Cloudflare R2 — push/pull/diff
 
 ## Features
 
-- **Push / Pull / Diff** per root folder, compared by SHA-256 against a per-prefix manifest. Nothing is ever deleted on either side.
+- **Push / Pull / Diff** per root folder, compared by SHA-256 against a per-prefix manifest. Pull never deletes. Push removes remote-only files from remote and from the manifest only after explicit confirmation in the delete prompt and the Push modal, then cleans up orphaned objects from those deletions whose SHA is no longer referenced by any manifest entry.
 - **Built-in roots:** `Skills/` (`~/.agents/skills`) and `Config/` (`~/.config/opencode`, only `AGENTS.md` and `opencode.jsonc`). Add your own roots via `config.yaml`.
 - **First-run setup on the Welcome screen:** if R2 settings are missing you get a form (secret masked), it writes `.env` for you (0600). No terminal prompts, no secret echoed.
 - **Drag & drop sharing:** drop a file or folder onto the terminal, pick an expiry (1h–7d), get a presigned download link. Sensitive/junk paths (`.env`, `.pem`/`.key`, `node_modules`, `dist`, …) are excluded by policy. Click the link line (or press `c`) to copy it, `d` revokes it.
@@ -49,6 +49,14 @@ j/k move  enter open  q quit
 ```
 
 Key ideas: `tab` switches root, `p` pushes, `P` pulls (both ask for confirmation first), `r` refreshes. Drop a file/folder anywhere on the Home or list screen to share it.
+
+On Push, if the push scope — selected files, or all descendants of the current folder when no files are selected — contains remote-only entries (present in the remote manifest but missing locally), a delete confirmation screen opens before the normal Push modal. It shows the count and list of missing-local paths:
+
+- `[y] delete on remote` — marks them for deletion and continues to the normal Push confirmation modal, which shows the delete count; pressing `enter` removes those manifest entries and deletes orphaned objects on remote where no remaining manifest entry references the same SHA.
+- `[n] keep remote` — does not delete; continues to the Push modal if there are files to upload, otherwise shows `nothing to push`.
+- `[esc] cancel` — cancels with nothing changed.
+
+Nothing is deleted by default: deletion only happens after `[y] delete on remote` and `enter` in the Push modal, and only applies to remote-only entries in the chosen scope. Other files are unaffected, objects still referenced by another manifest entry are kept, and Pull never deletes. Orphan object cleanup is best-effort per SHA. The Push result message includes the deleted count: `push done: uploaded X, deleted Y, failed Z`.
 
 ## Configuration
 

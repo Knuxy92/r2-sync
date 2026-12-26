@@ -39,10 +39,16 @@ TUI ซิงก์โฟลเดอร์ตั้งค่าขึ้น/ล
 ## Keys ใน TUI
 - `tab` สลับ root, `j/k` หรือลูกศรเลื่อน, `r` refresh
 - `p` Push / `P` Pull -> หน้าจอ confirm แสดงรายการก่อน กด `y` ทำจริง `n`/`esc` ยกเลิก
+- ขอบเขต Push คือไฟล์ที่เลือก หรือทุกไฟล์ใต้โฟลเดอร์ปัจจุบันถ้าไม่ได้เลือกไฟล์ ถ้าในขอบเขตมีรายการ remote-only (อยู่ใน manifest ฝั่ง remote แต่หายจากเครื่องนี้) จะเปิดหน้าจอยืนยันลบก่อน แสดงจำนวนกับรายการ path และมีตัวเลือก `[y] delete on remote`, `[n] keep remote`, `[esc] cancel`
+- `[y] delete on remote` ทำเครื่องหมายลบแล้วไปหน้า Push confirm ปกติ ซึ่งแสดงจำนวนที่จะลบ กด `Enter` จึงลบ entry ออกจาก manifest และลบ object ที่ไม่มี entry อื่นใน manifest อ้าง SHA เดียวกันบน remote
+- `[n] keep remote` ไม่ลบ และไปหน้า Push confirm ต่อถ้ามีไฟล์ต้องอัปโหลด ไม่งั้นขึ้น `nothing to push`
+- `[esc] cancel` ยกเลิกโดยไม่มีอะไรเปลี่ยน
+- ค่าเริ่มต้นคือไม่ลบ: ลบได้เฉพาะเมื่อเลือก `[y] delete on remote` แล้วกด `Enter` ในหน้า Push confirm และลบเฉพาะ remote-only ในขอบเขตที่เลือก ไฟล์อื่นไม่กระทบ ส่วน object ที่ยังมี entry อื่นใน manifest อ้าง SHA เดียวกันจะถูกเก็บไว้; Pull ไม่ลบไฟล์; การลบ object ที่ไม่มี entry อ้างถึง (orphan cleanup) เป็นแบบ best-effort ต่อ SHA
+- ข้อความผลลัพธ์ Push แสดง `push done: uploaded X, deleted Y, failed Z`
 - `q` ออก | สถานะ: synced / differs / local-only / remote-only, `MISSING-OBJ` = manifest ชี้ object ที่หาย
 
 ## ข้อจำกัด MVP (รู้ก่อนใช้)
-- ไม่ลบไฟล์ฝั่งไหนเลย: Push/Pull เขียนทับเฉพาะไฟล์ที่ differs และไฟล์ใหม่เท่านั้น (last-push-wins เมื่อกดยืนยัน)
+- Pull ไม่ลบไฟล์เลย; Push เขียนทับเฉพาะไฟล์ที่ differs และไฟล์ใหม่เท่านั้น การลบทำได้เฉพาะเมื่อเลือก `[y] delete on remote` แล้วกด `Enter` ในหน้า Push confirm และเกิดเฉพาะกับ remote-only ในขอบเขตที่เลือก (last-push-wins เมื่อกดยืนยัน); object ที่ยังมี entry อื่นใน manifest อ้าง SHA เดียวกันจะถูกเก็บไว้; orphan cleanup เป็นแบบ best-effort ต่อ SHA
 - ไม่มีเข้ารหัส, ไม่มี auto-sync/watch, สร้าง bucket ให้ไม่ได้, ไม่รวม git
 - ไฟล์บน R2 เป็น plaintext: ใครเข้าถึง bucket/token ได้อ่านไฟล์ได้โดยตรง
 - ลิงก์แชร์เป็นแบบ anyone-with-link: ใครมีลิงก์ก็โหลดไฟล์ได้จนหมดอายุ ไม่ต้องมีบัญชี
