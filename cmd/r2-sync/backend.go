@@ -513,8 +513,12 @@ func (b *backend) Push(ctx context.Context, rootIndex int, paths []string, delet
 	return opResult(res), b.errOut(err)
 }
 
-// Pull may filter the plan: it writes no manifest, so dropping unselected entries here is safe (unlike Push).
-func (b *backend) Pull(ctx context.Context, rootIndex int, paths []string, onProgress func(tuishell.ProgressDTO)) (tuishell.OpResult, error) {
+// Pull downloads paths and deletes local-only paths from LocalPath. It
+// writes no manifest and never touches remote state, so filtering the
+// plan to the requested entries is safe (unlike Push). Deletes are
+// honored only for plan entries whose status is local-only; a non-local
+// path listed in deletes is ignored and is not added to the subset plan.
+func (b *backend) Pull(ctx context.Context, rootIndex int, paths []string, deletes []string, onProgress func(tuishell.ProgressDTO)) (tuishell.OpResult, error) {
 	if b == nil {
 		return tuishell.OpResult{}, errBackendNotInitialized
 	}
@@ -535,7 +539,22 @@ func (b *backend) Pull(ctx context.Context, rootIndex int, paths []string, onPro
 		b.audit("pull", target, "error")
 		return tuishell.OpResult{}, err
 	}
-	res, err := b.syncer.PullWithProgress(ctx, subsetPlan(plan, paths), func(ev syncengine.ProgressEvent) {
+	delSet := make(map[string]bool, len(deletes))
+	statusByPath := make(map[string]syncengine.Status, len(plan.Entries))
+	for _, e := range plan.Entries {
+		statusByPath[e.RelPath] = e.Status
+	}
+	for _, d := range deletes {
+		if trimmed := strings.TrimSpace(d); trimmed != "" && statusByPath[trimmed] == syncengine.StatusLocalOnly {
+			delSet[trimmed] = true
+		}
+	}
+	selected := make([]string, 0, len(paths)+len(delSet))
+	selected = append(selected, paths...)
+	for d := range delSet {
+		selected = append(selected, d)
+	}
+	res, err := b.syncer.PullWithProgressDelete(ctx, subsetPlan(plan, selected), delSet, func(ev syncengine.ProgressEvent) {
 		if onProgress != nil {
 			onProgress(b.progressDTO(ev))
 		}

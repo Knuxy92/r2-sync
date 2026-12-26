@@ -67,7 +67,7 @@ func TestBackendNilSafety(t *testing.T) {
 	if _, err := nb.Push(ctx, 0, []string{"a.txt"}, []string{"b.txt"}, nil); err == nil {
 		t.Error("nil backend Push: want error, got nil")
 	}
-	if _, err := nb.Pull(ctx, 0, []string{"a.txt"}, nil); err == nil {
+	if _, err := nb.Pull(ctx, 0, []string{"a.txt"}, nil, nil); err == nil {
 		t.Error("nil backend Pull: want error, got nil")
 	}
 	if _, err := nb.Share(ctx, "/tmp/x.txt", 3600*1000000000, nil); err == nil {
@@ -88,7 +88,7 @@ func TestBackendNilSafety(t *testing.T) {
 	if _, err := b.Push(ctx, 0, []string{"a.txt"}, nil, nil); err == nil {
 		t.Error("nil-syncer Push: want error, got nil")
 	}
-	if _, err := b.Pull(ctx, 0, []string{"a.txt"}, nil); err == nil {
+	if _, err := b.Pull(ctx, 0, []string{"a.txt"}, nil, nil); err == nil {
 		t.Error("nil-syncer Pull: want error, got nil")
 	}
 	if _, err := b.Share(ctx, "/tmp/x.txt", 3600*1000000000, nil); err == nil {

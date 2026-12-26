@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -448,7 +449,7 @@ func TestBackendHomeSetupNeededWhenConfigIncomplete(t *testing.T) {
 	if _, err := b.Push(ctx, 0, []string{"a.txt"}, nil, nil); err == nil || err.Error() != "R2 not configured" {
 		t.Errorf("Push error = %v, want %q", err, "R2 not configured")
 	}
-	if _, err := b.Pull(ctx, 0, []string{"a.txt"}, nil); err == nil || err.Error() != "R2 not configured" {
+	if _, err := b.Pull(ctx, 0, []string{"a.txt"}, nil, nil); err == nil || err.Error() != "R2 not configured" {
 		t.Errorf("Pull error = %v, want %q", err, "R2 not configured")
 	}
 
@@ -816,5 +817,216 @@ func TestBackendPushNilAndEmptyDeletesPreservesRemoteOnly(t *testing.T) {
 	}
 	if len(m.Files) != 2 || !got["a.txt"] || !got["sub/b.txt"] {
 		t.Errorf("manifest files = %+v, want a.txt and sub/b.txt preserved", m.Files)
+	}
+}
+
+func backendFakeKeys(t *testing.T, fake *remote.Fake, prefix string) []string {
+	t.Helper()
+	objs, err := fake.List(context.Background(), prefix)
+	if err != nil {
+		t.Fatalf("list %q: %v", prefix, err)
+	}
+	keys := make([]string, 0, len(objs))
+	for _, o := range objs {
+		keys = append(keys, o.Key)
+	}
+	return keys
+}
+
+func backendManifestBytes(t *testing.T, fake *remote.Fake, prefix string) string {
+	t.Helper()
+	rc, err := fake.Get(context.Background(), syncengine.ManifestKey(prefix))
+	if err != nil {
+		t.Fatalf("get manifest %q: %v", prefix, err)
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("read manifest %q: %v", prefix, err)
+	}
+	return string(data)
+}
+
+func TestBackendPullDeletesLocalOnlyAndLeavesRemoteUntouched(t *testing.T) {
+	b, syncer, _, roots := setupBackend(t)
+	ctx := context.Background()
+	fake, ok := syncer.Remote.(*remote.Fake)
+	if !ok {
+		t.Fatalf("syncer.Remote = %T, want *remote.Fake", syncer.Remote)
+	}
+	if res, err := b.Push(ctx, 0, []string{"a.txt", "sub/b.txt"}, nil, nil); err != nil || res.Uploaded != 2 {
+		t.Fatalf("initial Push = %+v err=%v, want Uploaded=2", res, err)
+	}
+	writeTestFile(t, filepath.Join(roots[0].LocalPath, "new-local.txt"), "fresh-local")
+	manifestBefore := backendManifestBytes(t, fake, "Skills/")
+	keysBefore := backendFakeKeys(t, fake, "Skills/")
+
+	// Delete-only Pull: paths is nil, whitespace/empty deletes are trimmed
+	// or ignored, and the remote/manifest must not change.
+	var events []tuishell.ProgressDTO
+	res, err := b.Pull(ctx, 0, nil, []string{" new-local.txt ", "", "   "}, func(d tuishell.ProgressDTO) {
+		events = append(events, d)
+	})
+	if err != nil {
+		t.Fatalf("Pull delete-only: %v", err)
+	}
+	if res.Deleted != 1 || res.Downloaded != 0 || res.Failed != 0 {
+		t.Errorf("Pull result = %+v, want Deleted=1 Downloaded=0 Failed=0", res)
+	}
+	if len(events) != 1 || events[0].RelPath != "new-local.txt" || events[0].Done != 1 || events[0].Total != 1 || events[0].Failed != 0 || events[0].Err != "" {
+		t.Errorf("events = %+v, want one success event for new-local.txt (Done=1 Total=1)", events)
+	}
+	if _, err := os.Stat(filepath.Join(roots[0].LocalPath, "new-local.txt")); !os.IsNotExist(err) {
+		t.Errorf("new-local.txt stat err = %v, want removed", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(roots[0].LocalPath, "a.txt")); err != nil || string(got) != "aaa" {
+		t.Errorf("a.txt = %q, %v; want kept", string(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(roots[0].LocalPath, "sub", "b.txt")); err != nil || string(got) != "bbb" {
+		t.Errorf("sub/b.txt = %q, %v; want kept", string(got), err)
+	}
+	if after := backendManifestBytes(t, fake, "Skills/"); after != manifestBefore {
+		t.Errorf("manifest changed during delete-only Pull:\nbefore %s\nafter  %s", manifestBefore, after)
+	}
+	if keysAfter := backendFakeKeys(t, fake, "Skills/"); !slices.Equal(keysAfter, keysBefore) {
+		t.Errorf("remote keys changed during delete-only Pull: before %v after %v", keysBefore, keysAfter)
+	}
+}
+
+func TestBackendPullDeletesNonLocalOnlyIgnored(t *testing.T) {
+	b, syncer, _, roots := setupBackend(t)
+	ctx := context.Background()
+	fake, ok := syncer.Remote.(*remote.Fake)
+	if !ok {
+		t.Fatalf("syncer.Remote = %T, want *remote.Fake", syncer.Remote)
+	}
+	if res, err := b.Push(ctx, 0, []string{"a.txt", "sub/b.txt"}, nil, nil); err != nil || res.Uploaded != 2 {
+		t.Fatalf("initial Push = %+v err=%v, want Uploaded=2", res, err)
+	}
+	local := roots[0].LocalPath
+	// a.txt differs, sub/b.txt is remote-only, keep-local.txt is
+	// local-only but not listed in deletes.
+	writeTestFile(t, filepath.Join(local, "keep-local.txt"), "local-untouched")
+	writeTestFile(t, filepath.Join(local, "a.txt"), "aaa-v2")
+	if err := os.Remove(filepath.Join(local, "sub", "b.txt")); err != nil {
+		t.Fatalf("remove sub/b.txt: %v", err)
+	}
+	manifestBefore := backendManifestBytes(t, fake, "Skills/")
+	keysBefore := backendFakeKeys(t, fake, "Skills/")
+
+	// Non-local-only paths in deletes must be ignored: neither deleted nor
+	// added to the subset plan (so they are not downloaded either).
+	var events []tuishell.ProgressDTO
+	res, err := b.Pull(ctx, 0, nil, []string{"a.txt", "sub/b.txt", "ghost.txt"}, func(d tuishell.ProgressDTO) {
+		events = append(events, d)
+	})
+	if err != nil {
+		t.Fatalf("Pull with non-local-only deletes: %v", err)
+	}
+	if res.Deleted != 0 || res.Downloaded != 0 || res.Failed != 0 {
+		t.Errorf("Pull result = %+v, want all zero (non-local-only deletes ignored)", res)
+	}
+	if len(events) != 0 {
+		t.Errorf("events = %+v, want none", events)
+	}
+	if got, err := os.ReadFile(filepath.Join(local, "a.txt")); err != nil || string(got) != "aaa-v2" {
+		t.Errorf("a.txt = %q, %v; want unchanged differs file", string(got), err)
+	}
+	if _, err := os.Stat(filepath.Join(local, "sub", "b.txt")); !os.IsNotExist(err) {
+		t.Errorf("sub/b.txt stat err = %v, want not downloaded via deletes", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(local, "keep-local.txt")); err != nil || string(got) != "local-untouched" {
+		t.Errorf("keep-local.txt = %q, %v; want untouched", string(got), err)
+	}
+	if after := backendManifestBytes(t, fake, "Skills/"); after != manifestBefore {
+		t.Errorf("manifest changed:\nbefore %s\nafter  %s", manifestBefore, after)
+	}
+	if keysAfter := backendFakeKeys(t, fake, "Skills/"); !slices.Equal(keysAfter, keysBefore) {
+		t.Errorf("remote keys changed: before %v after %v", keysBefore, keysAfter)
+	}
+}
+
+func TestBackendPullCombinedPathsAndDeletes(t *testing.T) {
+	b, syncer, _, roots := setupBackend(t)
+	ctx := context.Background()
+	fake, ok := syncer.Remote.(*remote.Fake)
+	if !ok {
+		t.Fatalf("syncer.Remote = %T, want *remote.Fake", syncer.Remote)
+	}
+	if res, err := b.Push(ctx, 0, []string{"a.txt", "sub/b.txt"}, nil, nil); err != nil || res.Uploaded != 2 {
+		t.Fatalf("initial Push = %+v err=%v, want Uploaded=2", res, err)
+	}
+	local := roots[0].LocalPath
+	// a.txt differs, sub/b.txt is remote-only, and three local-only files
+	// exist: two selected for deletion and one unselected.
+	writeTestFile(t, filepath.Join(local, "a.txt"), "aaa-local-change")
+	if err := os.Remove(filepath.Join(local, "sub", "b.txt")); err != nil {
+		t.Fatalf("remove sub/b.txt: %v", err)
+	}
+	writeTestFile(t, filepath.Join(local, "l1.txt"), "local-one")
+	writeTestFile(t, filepath.Join(local, "sub2", "l2.txt"), "local-two")
+	writeTestFile(t, filepath.Join(local, "unselected.txt"), "keep-me")
+	manifestBefore := backendManifestBytes(t, fake, "Skills/")
+	keysBefore := backendFakeKeys(t, fake, "Skills/")
+
+	var events []tuishell.ProgressDTO
+	res, err := b.Pull(ctx, 0, []string{"a.txt", "sub/b.txt"}, []string{"l1.txt", "sub2/l2.txt"}, func(d tuishell.ProgressDTO) {
+		events = append(events, d)
+	})
+	if err != nil {
+		t.Fatalf("combined Pull: %v", err)
+	}
+	if res.Downloaded != 2 || res.Deleted != 2 || res.Failed != 0 {
+		t.Errorf("Pull result = %+v, want Downloaded=2 Deleted=2 Failed=0", res)
+	}
+	if len(events) != 4 {
+		t.Fatalf("events = %+v, want 4 (2 downloads + 2 deletes)", events)
+	}
+	seenDone := map[int]bool{}
+	byPath := make(map[string]tuishell.ProgressDTO, len(events))
+	for _, ev := range events {
+		if ev.Total != 4 {
+			t.Errorf("event %s Total = %d, want 4", ev.RelPath, ev.Total)
+		}
+		if ev.Done < 1 || ev.Done > 4 || seenDone[ev.Done] {
+			t.Errorf("event %s Done = %d invalid/duplicate (events %+v)", ev.RelPath, ev.Done, events)
+		}
+		seenDone[ev.Done] = true
+		if ev.Err != "" {
+			t.Errorf("event %s Err = %q, want empty", ev.RelPath, ev.Err)
+		}
+		byPath[ev.RelPath] = ev
+	}
+	for _, rel := range []string{"a.txt", "sub/b.txt", "l1.txt", "sub2/l2.txt"} {
+		if _, ok := byPath[rel]; !ok {
+			t.Errorf("no event for %s in %+v", rel, events)
+		}
+	}
+	if ev := byPath["l1.txt"]; ev.Done != 3 {
+		t.Errorf("l1.txt delete event Done = %d, want 3 (after 2 downloads)", ev.Done)
+	}
+	if ev := byPath["sub2/l2.txt"]; ev.Done != 4 {
+		t.Errorf("sub2/l2.txt delete event Done = %d, want 4", ev.Done)
+	}
+	if got, err := os.ReadFile(filepath.Join(local, "a.txt")); err != nil || string(got) != "aaa" {
+		t.Errorf("a.txt = %q, %v; want restored %q", string(got), err, "aaa")
+	}
+	if got, err := os.ReadFile(filepath.Join(local, "sub", "b.txt")); err != nil || string(got) != "bbb" {
+		t.Errorf("sub/b.txt = %q, %v; want restored %q", string(got), err, "bbb")
+	}
+	if _, err := os.Stat(filepath.Join(local, "l1.txt")); !os.IsNotExist(err) {
+		t.Errorf("l1.txt stat err = %v, want removed", err)
+	}
+	if _, err := os.Stat(filepath.Join(local, "sub2")); !os.IsNotExist(err) {
+		t.Errorf("empty parent sub2 stat err = %v, want pruned", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(local, "unselected.txt")); err != nil || string(got) != "keep-me" {
+		t.Errorf("unselected.txt = %q, %v; want kept (not in delete set)", string(got), err)
+	}
+	if after := backendManifestBytes(t, fake, "Skills/"); after != manifestBefore {
+		t.Errorf("manifest changed during Pull:\nbefore %s\nafter  %s", manifestBefore, after)
+	}
+	if keysAfter := backendFakeKeys(t, fake, "Skills/"); !slices.Equal(keysAfter, keysBefore) {
+		t.Errorf("remote keys changed during Pull: before %v after %v", keysBefore, keysAfter)
 	}
 }

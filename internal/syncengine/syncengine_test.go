@@ -2767,3 +2767,539 @@ func TestPushWithProgressSubsetDeleteNormalizesUppercaseSHA(t *testing.T) {
 		t.Errorf("orphan object Get err = %v, want ErrNotExist (candidate SHA must be lowercased)", err)
 	}
 }
+
+// writeGuardRemote wraps a Fake and records Put/Delete calls so Pull
+// tests can assert they never mutate remote state.
+type writeGuardRemote struct {
+	*remote.Fake
+	puts    int
+	deletes int
+}
+
+func (r *writeGuardRemote) Put(ctx context.Context, key string, body io.Reader, size int64) error {
+	r.puts++
+	return r.Fake.Put(ctx, key, body, size)
+}
+
+func (r *writeGuardRemote) Delete(ctx context.Context, key string) error {
+	r.deletes++
+	return r.Fake.Delete(ctx, key)
+}
+
+func TestPullWithProgressDeleteCombinedDownloadAndDeleteIgnoresNonLocalOnly(t *testing.T) {
+	ctx := context.Background()
+	guard := &writeGuardRemote{Fake: remote.NewFake()}
+	s := NewSyncer(guard)
+	src := makeRoot(t, map[string]string{
+		"r1.txt":   "r1-new",
+		"r2.txt":   "r2-new",
+		"same.txt": "same-content",
+	}, "Skills/")
+	plan, err := s.Diff(ctx, src, scan(t, src))
+	if err != nil {
+		t.Fatalf("diff src: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push src: %v", err)
+	}
+	putsBefore := guard.puts
+	manifestBefore := getBytes(t, guard.Fake, "Skills/manifest.json")
+	keysBefore := objectKeys(t, guard.Fake, "Skills/")
+
+	dstDir := t.TempDir()
+	writeFiles(t, dstDir, map[string]string{
+		"r1.txt":     "r1-old",
+		"same.txt":   "same-content",
+		"l1.txt":     "local1",
+		"sub/l2.txt": "local2",
+	})
+	dst := config.Root{Name: "skills", LocalPath: dstDir, RemotePrefix: "Skills/"}
+	plan2, err := s.Diff(ctx, dst, scan(t, dst))
+	if err != nil {
+		t.Fatalf("diff dst: %v", err)
+	}
+	wantStatus := map[string]Status{
+		"l1.txt":     StatusLocalOnly,
+		"r1.txt":     StatusDiffers,
+		"r2.txt":     StatusRemoteOnly,
+		"same.txt":   StatusSynced,
+		"sub/l2.txt": StatusLocalOnly,
+	}
+	for rel, want := range wantStatus {
+		if got := planEntry(t, plan2, rel).Status; got != want {
+			t.Fatalf("status %s = %q, want %q", rel, got, want)
+		}
+	}
+
+	// Deletes lists both local-only paths plus every other status and an
+	// unknown path: only the local-only paths may be removed, the others
+	// must still be handled as normal downloads / preserved.
+	deletes := map[string]bool{
+		"l1.txt":     true,
+		"sub/l2.txt": true,
+		"r1.txt":     true,
+		"r2.txt":     true,
+		"same.txt":   true,
+		"ghost.txt":  true,
+	}
+	rec := &eventRecorder{}
+	res, err := s.PullWithProgressDelete(ctx, plan2, deletes, rec.record)
+	if err != nil {
+		t.Fatalf("pull with deletes: %v", err)
+	}
+	if res.Downloaded != 2 || res.Written != 2 || res.Deleted != 2 || res.Failed != 0 || len(res.FailedPaths) != 0 {
+		t.Errorf("Result = %+v, want Downloaded=2 Written=2 Deleted=2 Failed=0", res)
+	}
+	events := rec.all()
+	if len(events) != 4 {
+		t.Fatalf("events = %+v, want 4 (2 downloads + 2 deletes)", events)
+	}
+	assertEventDoneSet(t, events, 4)
+	byRel := eventsByPath(events)
+	for _, rel := range []string{"l1.txt", "sub/l2.txt", "r1.txt", "r2.txt"} {
+		if ev, ok := byRel[rel]; !ok || ev.Err != nil || ev.Failed != 0 {
+			t.Errorf("event for %s = %+v (found=%v), want success", rel, ev, ok)
+		}
+	}
+	for _, rel := range []string{"same.txt", "ghost.txt"} {
+		if _, ok := byRel[rel]; ok {
+			t.Errorf("ignored delete %s produced an event: %+v", rel, byRel[rel])
+		}
+	}
+	// Downloads complete before deletes run, so delete events continue
+	// the same Done sequence at 3 and 4 in plan order.
+	if ev := byRel["l1.txt"]; ev.Done != 3 || ev.Total != 4 {
+		t.Errorf("l1.txt event = %+v, want Done=3 Total=4", ev)
+	}
+	if ev := byRel["sub/l2.txt"]; ev.Done != 4 || ev.Total != 4 {
+		t.Errorf("sub/l2.txt event = %+v, want Done=4 Total=4", ev)
+	}
+
+	if _, err := os.Stat(filepath.Join(dstDir, "l1.txt")); !os.IsNotExist(err) {
+		t.Errorf("l1.txt stat err = %v, want removed", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "sub")); !os.IsNotExist(err) {
+		t.Errorf("empty parent sub stat err = %v, want pruned", err)
+	}
+	if info, err := os.Stat(dstDir); err != nil || !info.IsDir() {
+		t.Errorf("root dir = %v, %v; want existing directory", info, err)
+	}
+	for rel, want := range map[string]string{
+		"r1.txt":   "r1-new",
+		"r2.txt":   "r2-new",
+		"same.txt": "same-content",
+	} {
+		if got := readLocal(t, dst, rel); got != want {
+			t.Errorf("%s = %q, want %q", rel, got, want)
+		}
+	}
+
+	if after := getBytes(t, guard.Fake, "Skills/manifest.json"); !bytes.Equal(after, manifestBefore) {
+		t.Errorf("manifest changed during Pull:\nbefore %s\nafter  %s", manifestBefore, after)
+	}
+	if keysAfter := objectKeys(t, guard.Fake, "Skills/"); !reflect.DeepEqual(keysAfter, keysBefore) {
+		t.Errorf("remote objects changed during Pull: before %v after %v", keysBefore, keysAfter)
+	}
+	if guard.puts != putsBefore || guard.deletes != 0 {
+		t.Errorf("remote mutated during Pull: puts=%d (want %d) deletes=%d (want 0)", guard.puts, putsBefore, guard.deletes)
+	}
+}
+
+func TestPullWithProgressDeleteDeleteOnlyAndIdempotentMissing(t *testing.T) {
+	ctx := context.Background()
+	guard := &writeGuardRemote{Fake: remote.NewFake()}
+	s := NewSyncer(guard)
+	root := makeRoot(t, map[string]string{"a.txt": "alpha", "sub/b.txt": "beta"}, "Skills/")
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff: %v", err)
+	}
+	for _, rel := range []string{"a.txt", "sub/b.txt"} {
+		if e := planEntry(t, plan, rel); e.Status != StatusLocalOnly {
+			t.Fatalf("%s status = %q, want local-only", rel, e.Status)
+		}
+	}
+	// a.txt disappears between the plan and the delete: removal is
+	// idempotent and still counts as a successful delete.
+	if err := os.Remove(filepath.Join(root.LocalPath, "a.txt")); err != nil {
+		t.Fatalf("remove a.txt: %v", err)
+	}
+
+	rec := &eventRecorder{}
+	res, err := s.PullWithProgressDelete(ctx, plan, map[string]bool{"a.txt": true, "sub/b.txt": true}, rec.record)
+	if err != nil {
+		t.Fatalf("delete-only pull: %v", err)
+	}
+	if res.Downloaded != 0 || res.Written != 0 || res.Deleted != 2 || res.Failed != 0 {
+		t.Errorf("Result = %+v, want Downloaded=0 Written=0 Deleted=2 Failed=0", res)
+	}
+	events := rec.all()
+	if len(events) != 2 {
+		t.Fatalf("events = %+v, want 2 delete events", events)
+	}
+	assertEventDoneSet(t, events, 2)
+	byRel := eventsByPath(events)
+	if ev := byRel["a.txt"]; ev.Done != 1 || ev.Total != 2 || ev.Err != nil {
+		t.Errorf("a.txt event = %+v, want Done=1 Total=2 success", ev)
+	}
+	if ev := byRel["sub/b.txt"]; ev.Done != 2 || ev.Total != 2 || ev.Err != nil {
+		t.Errorf("sub/b.txt event = %+v, want Done=2 Total=2 success", ev)
+	}
+	if _, err := os.Stat(filepath.Join(root.LocalPath, "sub")); !os.IsNotExist(err) {
+		t.Errorf("empty parent sub stat err = %v, want pruned", err)
+	}
+	if info, err := os.Stat(root.LocalPath); err != nil || !info.IsDir() {
+		t.Errorf("root dir = %v, %v; want existing directory", info, err)
+	}
+	if guard.puts != 0 || guard.deletes != 0 {
+		t.Errorf("remote mutated during delete-only pull: puts=%d deletes=%d, want 0/0", guard.puts, guard.deletes)
+	}
+	if keys := objectKeys(t, guard.Fake, "Skills/"); len(keys) != 0 {
+		t.Errorf("remote objects = %v, want none", keys)
+	}
+}
+
+func TestPullWithProgressDeleteCancelBeforeDeletes(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{"a.txt": "alpha", "b.txt": "beta"}, "Skills/")
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff: %v", err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	rec := &eventRecorder{}
+	res, err := s.PullWithProgressDelete(cctx, plan, map[string]bool{"a.txt": true, "b.txt": true}, rec.record)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if res.Deleted != 0 || res.Downloaded != 0 || res.Written != 0 || res.Failed != 0 {
+		t.Errorf("Result = %+v, want all zero before any delete", res)
+	}
+	if events := rec.all(); len(events) != 0 {
+		t.Errorf("events = %+v, want none when canceled before deletes", events)
+	}
+	for rel, want := range map[string]string{"a.txt": "alpha", "b.txt": "beta"} {
+		if got := readLocal(t, root, rel); got != want {
+			t.Errorf("%s = %q, want untouched %q", rel, got, want)
+		}
+	}
+}
+
+func TestPullWithProgressDeleteCancelMidDeletes(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{"a.txt": "alpha", "b.txt": "beta", "c.txt": "gamma"}, "Skills/")
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff: %v", err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var once sync.Once
+	rec := &eventRecorder{}
+	res, err := s.PullWithProgressDelete(cctx, plan,
+		map[string]bool{"a.txt": true, "b.txt": true, "c.txt": true},
+		func(ev ProgressEvent) {
+			rec.record(ev)
+			once.Do(cancel)
+		})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if res.Deleted != 1 || res.Failed != 0 || res.Downloaded != 0 || res.Written != 0 {
+		t.Errorf("Result = %+v, want Deleted=1 Failed=0 Downloaded=0 Written=0", res)
+	}
+	events := rec.all()
+	if len(events) != 1 || events[0].RelPath != "a.txt" || events[0].Done != 1 || events[0].Total != 3 || events[0].Err != nil || events[0].Failed != 0 {
+		t.Errorf("events = %+v, want one success event for a.txt Done=1 Total=3", events)
+	}
+	if _, err := os.Stat(filepath.Join(root.LocalPath, "a.txt")); !os.IsNotExist(err) {
+		t.Errorf("a.txt stat err = %v, want removed before cancel", err)
+	}
+	for rel, want := range map[string]string{"b.txt": "beta", "c.txt": "gamma"} {
+		if got := readLocal(t, root, rel); got != want {
+			t.Errorf("%s = %q, want untouched %q after cancel", rel, got, want)
+		}
+	}
+}
+
+func TestPullWithProgressDeleteFailureContinues(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{"a.txt": "alpha", "z.txt": "zeta"}, "Skills/")
+	// m-dir is a non-empty directory, so os.Remove fails on it and the
+	// delete must be recorded as failed while later entries still run.
+	writeFiles(t, root.LocalPath, map[string]string{"m-dir/inner.txt": "inner"})
+	local := append(scan(t, root), localtree.Entry{
+		RelPath: "m-dir",
+		SHA256:  strings.Repeat("d", 64),
+		Size:    int64(len("inner")),
+	})
+	plan, err := s.Diff(ctx, root, local)
+	if err != nil {
+		t.Fatalf("diff: %v", err)
+	}
+	for _, rel := range []string{"a.txt", "m-dir", "z.txt"} {
+		if e := planEntry(t, plan, rel); e.Status != StatusLocalOnly {
+			t.Fatalf("%s status = %q, want local-only", rel, e.Status)
+		}
+	}
+
+	rec := &eventRecorder{}
+	res, err := s.PullWithProgressDelete(ctx, plan,
+		map[string]bool{"a.txt": true, "m-dir": true, "z.txt": true}, rec.record)
+	if err != nil {
+		t.Fatalf("PullWithProgressDelete = %v, want nil (delete failures continue)", err)
+	}
+	if res.Deleted != 2 || res.Failed != 1 || !reflect.DeepEqual(res.FailedPaths, []string{"m-dir"}) {
+		t.Errorf("Result = %+v, want Deleted=2 Failed=1 FailedPaths=[m-dir]", res)
+	}
+	events := rec.all()
+	if len(events) != 3 {
+		t.Fatalf("events = %+v, want 3 events (2 deletes + 1 failure)", events)
+	}
+	assertEventDoneSet(t, events, 3)
+	byRel := eventsByPath(events)
+	if ev := byRel["m-dir"]; ev.Err == nil || ev.Failed != 1 || !strings.Contains(ev.Err.Error(), "delete local-only") {
+		t.Errorf("m-dir event = %+v, want delete failure with Failed=1", ev)
+	}
+	for _, rel := range []string{"a.txt", "z.txt"} {
+		if ev, ok := byRel[rel]; !ok || ev.Err != nil {
+			t.Errorf("event for %s = %+v (found=%v), want success event (Err nil)", rel, ev, ok)
+		}
+		if _, err := os.Stat(filepath.Join(root.LocalPath, rel)); !os.IsNotExist(err) {
+			t.Errorf("%s stat err = %v, want removed despite m-dir failure", rel, err)
+		}
+	}
+	if ev := byRel["a.txt"]; ev.Done != 1 || ev.Failed != 0 {
+		t.Errorf("a.txt event = %+v, want Done=1 Failed=0", ev)
+	}
+	if ev := byRel["z.txt"]; ev.Done != 3 || ev.Failed != 1 {
+		t.Errorf("z.txt event = %+v, want Done=3 Failed=1 (cumulative) after continued delete", ev)
+	}
+	if got, err := os.ReadFile(filepath.Join(root.LocalPath, "m-dir", "inner.txt")); err != nil || string(got) != "inner" {
+		t.Errorf("m-dir/inner.txt = %q, %v; want untouched", string(got), err)
+	}
+}
+
+func TestPullWithProgressDeleteRejectsTraversalPath(t *testing.T) {
+	ctx := context.Background()
+	outer := t.TempDir()
+	rootDir := filepath.Join(outer, "root")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		t.Fatalf("mkdir root: %v", err)
+	}
+	outside := filepath.Join(outer, "outside.txt")
+	if err := os.WriteFile(outside, []byte("keep"), 0o644); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	writeFiles(t, rootDir, map[string]string{"ok.txt": "ok"})
+	root := config.Root{Name: "root", LocalPath: rootDir, RemotePrefix: "Skills/"}
+	s := NewSyncer(remote.NewFake())
+	local := []localtree.Entry{
+		{RelPath: "../outside.txt", SHA256: strings.Repeat("e", 64), Size: 4},
+		{RelPath: "ok.txt", SHA256: strings.Repeat("f", 64), Size: 2},
+	}
+	plan, err := s.Diff(ctx, root, local)
+	if err != nil {
+		t.Fatalf("diff: %v", err)
+	}
+
+	rec := &eventRecorder{}
+	res, err := s.PullWithProgressDelete(ctx, plan,
+		map[string]bool{"../outside.txt": true, "ok.txt": true}, rec.record)
+	if err != nil {
+		t.Fatalf("PullWithProgressDelete = %v, want nil (rejected path is a per-file failure)", err)
+	}
+	if res.Deleted != 1 || res.Failed != 1 || !reflect.DeepEqual(res.FailedPaths, []string{"../outside.txt"}) {
+		t.Errorf("Result = %+v, want Deleted=1 Failed=1 FailedPaths=[../outside.txt]", res)
+	}
+	events := rec.all()
+	if len(events) != 2 {
+		t.Fatalf("events = %+v, want 2 events", events)
+	}
+	assertEventDoneSet(t, events, 2)
+	byRel := eventsByPath(events)
+	if ev := byRel["../outside.txt"]; ev.Err == nil || ev.Failed != 1 || !strings.Contains(ev.Err.Error(), "escapes sync root") {
+		t.Errorf("traversal event = %+v, want escapes sync root error", ev)
+	}
+	if got, err := os.ReadFile(outside); err != nil || string(got) != "keep" {
+		t.Errorf("outside file = %q, %v; want untouched", string(got), err)
+	}
+	if _, err := os.Stat(filepath.Join(rootDir, "ok.txt")); !os.IsNotExist(err) {
+		t.Errorf("ok.txt stat err = %v, want removed after traversal failure", err)
+	}
+}
+
+func TestPullWithProgressDeleteUsesLocalPathNotPullLocalPath(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	src := makeRoot(t, map[string]string{"remote.txt": "remote-data"}, "Projects/")
+	plan, err := s.Diff(ctx, src, scan(t, src))
+	if err != nil {
+		t.Fatalf("diff src: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push src: %v", err)
+	}
+
+	dstDir := t.TempDir()
+	pullDir := t.TempDir()
+	writeFiles(t, dstDir, map[string]string{"local-only.txt": "local-copy"})
+	writeFiles(t, pullDir, map[string]string{"local-only.txt": "pull-copy"})
+	dst := config.Root{Name: "Projects", LocalPath: dstDir, RemotePrefix: "Projects/", PullLocalPath: pullDir}
+	plan2, err := s.Diff(ctx, dst, scan(t, dst))
+	if err != nil {
+		t.Fatalf("diff dst: %v", err)
+	}
+	if e := planEntry(t, plan2, "local-only.txt"); e.Status != StatusLocalOnly {
+		t.Fatalf("local-only.txt status = %q, want local-only", e.Status)
+	}
+
+	rec := &eventRecorder{}
+	res, err := s.PullWithProgressDelete(ctx, plan2, map[string]bool{"local-only.txt": true}, rec.record)
+	if err != nil {
+		t.Fatalf("pull: %v", err)
+	}
+	if res.Downloaded != 1 || res.Written != 1 || res.Deleted != 1 || res.Failed != 0 {
+		t.Errorf("Result = %+v, want Downloaded=1 Written=1 Deleted=1 Failed=0", res)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "local-only.txt")); !os.IsNotExist(err) {
+		t.Errorf("LocalPath local-only.txt stat err = %v, want removed from LocalPath", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(pullDir, "local-only.txt")); err != nil || string(got) != "pull-copy" {
+		t.Errorf("PullLocalPath local-only.txt = %q, %v; want untouched pull-copy", string(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(pullDir, "remote.txt")); err != nil || string(got) != "remote-data" {
+		t.Errorf("PullLocalPath remote.txt = %q, %v; want remote-data", string(got), err)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "remote.txt")); !os.IsNotExist(err) {
+		t.Errorf("LocalPath remote.txt stat err = %v, want download written only under PullLocalPath", err)
+	}
+	events := rec.all()
+	if len(events) != 2 {
+		t.Fatalf("events = %+v, want 2 events", events)
+	}
+	assertEventDoneSet(t, events, 2)
+}
+
+func TestPullWithProgressDeletePrunesEmptyDirsNotRoot(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{
+		"deep/nested/gone.txt": "gone",
+		"deep/keep.txt":        "keep",
+		"only/inner/x.txt":     "x",
+	}, "Skills/")
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff: %v", err)
+	}
+
+	rec := &eventRecorder{}
+	res, err := s.PullWithProgressDelete(ctx, plan,
+		map[string]bool{"deep/nested/gone.txt": true, "only/inner/x.txt": true}, rec.record)
+	if err != nil {
+		t.Fatalf("pull: %v", err)
+	}
+	if res.Deleted != 2 || res.Downloaded != 0 || res.Written != 0 || res.Failed != 0 {
+		t.Errorf("Result = %+v, want Deleted=2 Downloaded=0 Written=0 Failed=0", res)
+	}
+	events := rec.all()
+	if len(events) != 2 {
+		t.Fatalf("events = %+v, want 2 delete events", events)
+	}
+	assertEventDoneSet(t, events, 2)
+	if _, err := os.Stat(filepath.Join(root.LocalPath, "deep", "nested")); !os.IsNotExist(err) {
+		t.Errorf("deep/nested stat err = %v, want pruned", err)
+	}
+	if _, err := os.Stat(filepath.Join(root.LocalPath, "only")); !os.IsNotExist(err) {
+		t.Errorf("only stat err = %v, want pruned", err)
+	}
+	if got := readLocal(t, root, "deep/keep.txt"); got != "keep" {
+		t.Errorf("deep/keep.txt = %q, want keep (non-empty dir must not be removed)", got)
+	}
+	if info, err := os.Stat(root.LocalPath); err != nil || !info.IsDir() {
+		t.Errorf("root dir = %v, %v; want existing directory", info, err)
+	}
+	entries := scan(t, root)
+	if len(entries) != 1 || entries[0].RelPath != "deep/keep.txt" {
+		t.Errorf("remaining scan = %+v, want only deep/keep.txt", entries)
+	}
+}
+
+func TestPullWithProgressAndLegacyPreserveLocalOnly(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	src := makeRoot(t, map[string]string{"remote.txt": "remote-data"}, "Skills/")
+	plan, err := s.Diff(ctx, src, scan(t, src))
+	if err != nil {
+		t.Fatalf("diff src: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push src: %v", err)
+	}
+	dstDir := t.TempDir()
+	writeFiles(t, dstDir, map[string]string{"local-only.txt": "keep-local"})
+	dst := config.Root{Name: "skills", LocalPath: dstDir, RemotePrefix: "Skills/"}
+	plan2, err := s.Diff(ctx, dst, scan(t, dst))
+	if err != nil {
+		t.Fatalf("diff dst: %v", err)
+	}
+
+	// PullWithProgress (nil deletes) downloads remote.txt only; the
+	// local-only file is not actionable and Total excludes it.
+	rec := &eventRecorder{}
+	res, err := s.PullWithProgress(ctx, plan2, rec.record)
+	if err != nil {
+		t.Fatalf("PullWithProgress: %v", err)
+	}
+	if res.Downloaded != 1 || res.Written != 1 || res.Deleted != 0 || res.Failed != 0 {
+		t.Errorf("PullWithProgress Result = %+v, want Downloaded=1 Written=1 Deleted=0", res)
+	}
+	events := rec.all()
+	if len(events) != 1 || events[0].RelPath != "remote.txt" || events[0].Total != 1 || events[0].Done != 1 {
+		t.Errorf("PullWithProgress events = %+v, want one event for remote.txt (Total=1)", events)
+	}
+	if got := readLocal(t, dst, "local-only.txt"); got != "keep-local" {
+		t.Errorf("local-only.txt = %q, want kept after PullWithProgress", got)
+	}
+
+	plan3, err := s.Diff(ctx, dst, scan(t, dst))
+	if err != nil {
+		t.Fatalf("diff after pull: %v", err)
+	}
+	if e := planEntry(t, plan3, "local-only.txt"); e.Status != StatusLocalOnly {
+		t.Fatalf("local-only.txt status = %q, want local-only", e.Status)
+	}
+	if e := planEntry(t, plan3, "remote.txt"); e.Status != StatusSynced {
+		t.Fatalf("remote.txt status = %q, want synced", e.Status)
+	}
+
+	// PullWithProgressDelete with nil deletes never removes local-only.
+	res, err = s.PullWithProgressDelete(ctx, plan3, nil, nil)
+	if err != nil || res.Downloaded != 0 || res.Deleted != 0 || res.Failed != 0 {
+		t.Fatalf("PullWithProgressDelete nil deletes = %+v, err=%v; want nothing to do and no deletes", res, err)
+	}
+	if got := readLocal(t, dst, "local-only.txt"); got != "keep-local" {
+		t.Errorf("local-only.txt = %q, want kept after nil-delete PullWithProgressDelete", got)
+	}
+
+	// Legacy Pull keeps its behavior and never deletes local-only files.
+	res, err = s.Pull(ctx, plan3)
+	if err != nil || res.Downloaded != 0 || res.Deleted != 0 {
+		t.Fatalf("legacy Pull = %+v, err=%v; want nothing to do and no deletes", res, err)
+	}
+	if got := readLocal(t, dst, "local-only.txt"); got != "keep-local" {
+		t.Errorf("local-only.txt = %q, want kept after legacy Pull", got)
+	}
+}

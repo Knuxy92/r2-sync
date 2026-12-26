@@ -76,7 +76,8 @@ type Plan struct {
 // Result counts work actually performed. Push sets Downloaded to 0 and
 // Written to 1 when the new manifest was written; Deleted counts
 // remote-only manifest entries removed by PushWithProgressSubsetDelete.
-// Pull counts each file downloaded and written locally. Failed and
+// Pull counts each file downloaded and written locally; Deleted counts
+// local-only files removed by PullWithProgressDelete. Failed and
 // FailedPaths are filled by the WithProgress modes, which continue past
 // per-file failures; the legacy abort-on-first-error Push/Pull leave them
 // zero.
@@ -447,6 +448,23 @@ func effectiveDeletes(plan Plan, deletes map[string]bool) (map[string]bool, []Pl
 	return eff, entries
 }
 
+// effectiveLocalDeletes filters deletes down to paths whose plan entry is
+// local-only: any other path (synced, differs, remote-only, or absent
+// from plan) is ignored and can never be deleted. Matching entries are
+// returned in plan order.
+func effectiveLocalDeletes(plan Plan, deletes map[string]bool) []PlanEntry {
+	if len(deletes) == 0 {
+		return nil
+	}
+	var entries []PlanEntry
+	for _, e := range plan.Entries {
+		if e.Status == StatusLocalOnly && deletes[e.RelPath] {
+			entries = append(entries, e)
+		}
+	}
+	return entries
+}
+
 // orphanObjectKeys returns the object keys of deleted entries whose
 // content is not referenced by any entry of the final merged manifest.
 // SHAs are normalized to lowercase and deduplicated; an invalid SHA is
@@ -685,24 +703,54 @@ func (s *Syncer) putObjectVerified(ctx context.Context, prefix string, e PlanEnt
 // Pull downloads every differing and remote-only entry to its local path,
 // verifying the SHA-256 as it streams to a temp file in the destination
 // directory before renaming it into place. Local-only and synced entries
-// are left untouched. Pull aborts on the first per-file error.
+// are left untouched and Pull deletes nothing. Pull aborts on the first
+// per-file error.
 func (s *Syncer) Pull(ctx context.Context, plan Plan) (Result, error) {
-	return s.pull(ctx, plan, nil, false)
+	return s.pull(ctx, plan, nil, nil, false)
 }
 
-// PullWithProgress is Pull with per-file progress events and
-// continue-on-error: a file that fails to download is recorded in
-// Result.Failed/FailedPaths, its temp file is removed, and processing
-// continues with the next file. On completion of every file it returns the
-// full Result and a nil error even when Failed > 0. Context cancellation
-// stops immediately with ctx.Err().
+// PullWithProgress is PullWithProgressDelete with nil deletes: local-only
+// entries are never deleted. It reports per-file progress events and
+// continues past per-file failures: a file that fails to download is
+// recorded in Result.Failed/FailedPaths, its temp file is removed, and
+// processing continues with the next file. On completion of every file it
+// returns the full Result and a nil error even when Failed > 0. Context
+// cancellation stops immediately with ctx.Err().
 func (s *Syncer) PullWithProgress(ctx context.Context, plan Plan, onProgress func(ProgressEvent)) (Result, error) {
-	return s.pull(ctx, plan, onProgress, true)
+	return s.PullWithProgressDelete(ctx, plan, nil, onProgress)
 }
 
-func (s *Syncer) pull(ctx context.Context, plan Plan, onProgress func(ProgressEvent), continueOnError bool) (Result, error) {
+// PullWithProgressDelete is PullWithProgress plus deletion of selected
+// local-only entries from the local root (plan.Root.LocalPath only, never
+// PullLocalPath). Downloads remain limited to differing and remote-only
+// entries; paths in deletes are honored only when their plan entry is
+// local-only, so any other path (synced, differs, remote-only, or absent
+// from plan) is ignored and never deleted, and a delete never makes a
+// local-only entry downloadable. Progress Total is the number of
+// download-actionable entries plus honored deletes, computed at the
+// start.
+//
+// After every download worker finishes and while ctx is still alive,
+// honored deletes run in plan order: each path is resolved with
+// localPath under plan.Root.LocalPath, removed with os.Remove (a missing
+// file counts as success, so deletion is idempotent), counted in
+// Result.Deleted, and reported as one success progress event (Done
+// continues from downloads). Empty parent directories left behind are
+// pruned best-effort up to but never including Root.LocalPath. A delete
+// failure is recorded in Result.Failed/FailedPaths and processing
+// continues with the next delete; deletion errors never fail the Pull.
+// Each delete checks ctx.Err() first: cancellation returns the Result
+// accumulated so far (including Deleted for files already removed) and
+// ctx.Err(), leaving the remaining local-only files untouched. Pull
+// never writes the manifest or modifies remote state; the remote is
+// only read for downloads.
+func (s *Syncer) PullWithProgressDelete(ctx context.Context, plan Plan, deletes map[string]bool, onProgress func(ProgressEvent)) (Result, error) {
+	return s.pull(ctx, plan, deletes, onProgress, true)
+}
+
+func (s *Syncer) pull(ctx context.Context, plan Plan, deletes map[string]bool, onProgress func(ProgressEvent), continueOnError bool) (Result, error) {
 	if continueOnError {
-		return s.pullParallel(ctx, plan, onProgress)
+		return s.pullParallel(ctx, plan, deletes, onProgress)
 	}
 	if err := s.checkRemote(); err != nil {
 		return Result{}, err
@@ -867,6 +915,7 @@ type progressState struct {
 	done        int
 	uploaded    int
 	downloaded  int
+	deleted     int
 	written     int
 	failed      int
 	failedPaths []string
@@ -879,6 +928,20 @@ func (st *progressState) recordSuccess(rel string, total int, onProgress func(Pr
 	st.uploaded += uploaded
 	st.downloaded += downloaded
 	st.written += written
+	ev := ProgressEvent{RelPath: rel, Done: st.done, Total: total, Failed: st.failed}
+	st.mu.Unlock()
+	if onProgress != nil {
+		onProgress(ev)
+	}
+}
+
+// recordDeleteSuccess counts one removed local-only file: Done and
+// Deleted advance together and a success event is emitted with the same
+// cumulative counters.
+func (st *progressState) recordDeleteSuccess(rel string, total int, onProgress func(ProgressEvent)) {
+	st.mu.Lock()
+	st.done++
+	st.deleted++
 	ev := ProgressEvent{RelPath: rel, Done: st.done, Total: total, Failed: st.failed}
 	st.mu.Unlock()
 	if onProgress != nil {
@@ -918,6 +981,7 @@ func (st *progressState) result() Result {
 	res := Result{
 		Uploaded:    st.uploaded,
 		Downloaded:  st.downloaded,
+		Deleted:     st.deleted,
 		Written:     st.written,
 		Failed:      st.failed,
 		FailedPaths: sorted,
@@ -1121,10 +1185,11 @@ func (s *Syncer) pushParallel(ctx context.Context, plan Plan, only map[string]bo
 	return result, nil
 }
 
-// pullParallel is the parallel form of PullWithProgress: up to
-// progressWorkers goroutines run the unchanged downloadOne per file (each
-// with its own Result sink) and counters merge under lock.
-func (s *Syncer) pullParallel(ctx context.Context, plan Plan, onProgress func(ProgressEvent)) (Result, error) {
+// pullParallel is the parallel form of PullWithProgressDelete: up to
+// progressWorkers goroutines run the unchanged downloadOne per actionable
+// file (each with its own Result sink) and counters merge under lock;
+// honored local-only deletes then run sequentially in plan order.
+func (s *Syncer) pullParallel(ctx context.Context, plan Plan, deletes map[string]bool, onProgress func(ProgressEvent)) (Result, error) {
 	if err := s.checkRemote(); err != nil {
 		return Result{}, err
 	}
@@ -1135,7 +1200,8 @@ func (s *Syncer) pullParallel(ctx context.Context, plan Plan, onProgress func(Pr
 			actionable = append(actionable, e)
 		}
 	}
-	total := len(actionable)
+	localDeletes := effectiveLocalDeletes(plan, deletes)
+	total := len(actionable) + len(localDeletes)
 	state := &progressState{}
 
 	jobs := make(chan PlanEntry, len(actionable))
@@ -1175,5 +1241,47 @@ func (s *Syncer) pullParallel(ctx context.Context, plan Plan, onProgress func(Pr
 	if err := ctx.Err(); err != nil {
 		return state.result(), err
 	}
+
+	for _, e := range localDeletes {
+		if err := ctx.Err(); err != nil {
+			return state.result(), err
+		}
+		full, lerr := localPath(plan.Root.LocalPath, e.RelPath)
+		if lerr != nil {
+			state.recordFailure(e.RelPath, total, onProgress, lerr, 0)
+			continue
+		}
+		if rerr := os.Remove(full); rerr != nil && !os.IsNotExist(rerr) {
+			state.recordFailure(e.RelPath, total, onProgress, fmt.Errorf("sync: delete local-only file %q: %w", e.RelPath, rerr), 0)
+			continue
+		}
+		state.recordDeleteSuccess(e.RelPath, total, onProgress)
+		pruneEmptyParents(plan.Root.LocalPath, full)
+	}
 	return state.result(), nil
+}
+
+// pruneEmptyParents removes empty directories upward from the parent of
+// removedPath, stopping at (and never removing) rootPath or at the first
+// os.Remove failure (non-empty, missing, permission). It is best-effort
+// and only walks ancestors that stay inside rootPath.
+func pruneEmptyParents(rootPath, removedPath string) {
+	rootAbs, err := filepath.Abs(rootPath)
+	if err != nil {
+		return
+	}
+	dir, err := filepath.Abs(filepath.Dir(removedPath))
+	if err != nil {
+		return
+	}
+	for {
+		rel, rerr := filepath.Rel(rootAbs, dir)
+		if rerr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return
+		}
+		if err := os.Remove(dir); err != nil {
+			return
+		}
+		dir = filepath.Dir(dir)
+	}
 }
