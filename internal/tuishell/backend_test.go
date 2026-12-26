@@ -2,6 +2,7 @@ package tuishell
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ type fakeBackend struct {
 	planFn      func(call int, rootIndex int) ([]EntryDTO, error)
 	planCalls   int
 	pushPaths   []string
+	pushDeletes []string
 	pullPaths   []string
 	pushCalls   int
 	pullCalls   int
@@ -102,9 +104,10 @@ func (f *fakeBackend) planCount() int {
 	return f.planCalls
 }
 
-func (f *fakeBackend) Push(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error) {
+func (f *fakeBackend) Push(ctx context.Context, rootIndex int, paths []string, deletes []string, onProgress func(ProgressDTO)) (OpResult, error) {
 	f.mu.Lock()
 	f.pushPaths = append([]string(nil), paths...)
+	f.pushDeletes = append([]string(nil), deletes...)
 	f.pushCalls++
 	f.mu.Unlock()
 	if f.block {
@@ -120,7 +123,7 @@ func (f *fakeBackend) Push(ctx context.Context, rootIndex int, paths []string, o
 			onProgress(ProgressDTO{RelPath: p, Done: i + 1, Total: len(paths)})
 		}
 	}
-	return OpResult{Uploaded: len(paths)}, nil
+	return OpResult{Uploaded: len(paths), Deleted: len(deletes)}, nil
 }
 
 func (f *fakeBackend) Pull(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error) {
@@ -577,6 +580,504 @@ func TestFakeBackendNothingToPush(t *testing.T) {
 	}
 	if !strings.Contains(m.statusMsg, "nothing to push") {
 		t.Fatalf("statusMsg = %q, want nothing to push", m.statusMsg)
+	}
+}
+
+func TestDeleteConfirmSanitizedAndYesSendsDeletes(t *testing.T) {
+	f := newFakeBackend()
+	evil := "dir/evil\x1b[31mRED\nline\u202e.txt"
+	f.planFn = func(call, rootIndex int) ([]EntryDTO, error) {
+		return []EntryDTO{
+			{RelPath: "dir/keep.txt", Status: statusLocalOnly, LocalSize: 100},
+			{RelPath: evil, Status: statusRemoteOnly, RemoteSize: 50},
+		}, nil
+	}
+	m := newFakeHomeModel(t, f)
+	m = enterFakeRoot(t, m)
+	m, _ = press(t, m, "p")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("mode after p = %v, want delete confirm", m.mode)
+	}
+	if len(m.deleteCandidates) != 1 || m.deleteCandidates[0].path != evil {
+		t.Fatalf("delete candidates = %+v, want original evil path", m.deleteCandidates)
+	}
+	raw := viewOf(m)
+	plain := stripANSIForTest(raw)
+	for _, want := range []string{
+		"Deleted locally — delete from remote too?",
+		"1 file(s) missing locally but still in remote manifest",
+		"evil[31mREDline.txt",
+		"[y] delete on remote   [n] keep remote   [esc] cancel",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("delete confirm view missing %q:\n%s", want, plain)
+		}
+	}
+	for _, bad := range []string{"\x1b[31mRED", "\u202e"} {
+		if strings.Contains(raw, bad) {
+			t.Fatalf("delete confirm leaked dangerous %q:\n%s", bad, raw)
+		}
+	}
+	if strings.Contains(plain, "dir/keep.txt") {
+		t.Fatalf("delete confirm should list only delete candidates:\n%s", plain)
+	}
+	m, _ = press(t, m, "y")
+	if m.mode != modeModal {
+		t.Fatalf("mode after y = %v, want modal", m.mode)
+	}
+	if len(m.remoteDeletes) != 1 || m.remoteDeletes[0] != evil {
+		t.Fatalf("remoteDeletes = %v, want [%q]", m.remoteDeletes, evil)
+	}
+	if len(m.deleteCandidates) != 0 {
+		t.Fatalf("delete candidates not cleared after y: %d", len(m.deleteCandidates))
+	}
+	modal := stripANSIForTest(viewOf(m))
+	for _, want := range []string{"Push to Skills/", "1 new", "0 overwrite", "1 delete", "[enter] push", "[esc] cancel"} {
+		if !strings.Contains(modal, want) {
+			t.Fatalf("modal view missing %q:\n%s", want, modal)
+		}
+	}
+	m, _ = press(t, m, "enter")
+	if m.mode != modeProgress {
+		t.Fatalf("mode after enter = %v, want progress", m.mode)
+	}
+	rawDone := m.opCmd()
+	done, ok := rawDone.(opDoneMsg)
+	if !ok {
+		t.Fatalf("op Cmd returned %T, want opDoneMsg", rawDone)
+	}
+	if done.err != nil || done.result.Uploaded != 1 || done.result.Deleted != 1 || done.result.Failed != 0 {
+		t.Fatalf("done = %+v err=%v, want uploaded 1 deleted 1", done.result, done.err)
+	}
+	f.mu.Lock()
+	gotPaths := append([]string(nil), f.pushPaths...)
+	gotDeletes := append([]string(nil), f.pushDeletes...)
+	f.mu.Unlock()
+	if len(gotPaths) != 1 || gotPaths[0] != "dir/keep.txt" {
+		t.Fatalf("backend Push paths = %v, want [dir/keep.txt]", gotPaths)
+	}
+	if len(gotDeletes) != 1 || gotDeletes[0] != evil {
+		t.Fatalf("backend Push deletes = %v, want [%q]", gotDeletes, evil)
+	}
+	updated, cmd := m.Update(done)
+	m = updated.(Model)
+	if m.statusMsg != "push done: uploaded 1, deleted 1, failed 0" {
+		t.Fatalf("statusMsg = %q, want push done with deleted count", m.statusMsg)
+	}
+	if len(m.remoteDeletes) != 0 || m.deleteCandidates != nil || m.targets != nil {
+		t.Fatalf("opDone leaked state: deletes=%v candidates=%d targets=%d", m.remoteDeletes, len(m.deleteCandidates), len(m.targets))
+	}
+	m = runCmds(t, m, cmd)
+	if view := stripANSIForTest(viewOf(m)); !strings.Contains(view, "uploaded 1, deleted 1") {
+		t.Fatalf("list view missing push done summary:\n%s", view)
+	}
+}
+
+func TestDeleteConfirmNoKeepsRemoteAndStillPushesUploads(t *testing.T) {
+	f := newFakeBackend()
+	f.planFn = func(call, rootIndex int) ([]EntryDTO, error) {
+		return []EntryDTO{
+			{RelPath: "dir/keep.txt", Status: statusLocalOnly, LocalSize: 100},
+			{RelPath: "dir/gone.txt", Status: statusRemoteOnly, RemoteSize: 50},
+		}, nil
+	}
+	m := newFakeHomeModel(t, f)
+	m = enterFakeRoot(t, m)
+	m, _ = press(t, m, "p")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("mode after p = %v, want delete confirm", m.mode)
+	}
+	m, _ = press(t, m, "N")
+	if m.mode != modeModal {
+		t.Fatalf("mode after N = %v, want modal", m.mode)
+	}
+	if len(m.remoteDeletes) != 0 || m.deleteCandidates != nil {
+		t.Fatalf("N kept deletes in state: deletes=%v candidates=%d", m.remoteDeletes, len(m.deleteCandidates))
+	}
+	modal := stripANSIForTest(viewOf(m))
+	for _, want := range []string{"1 new", "0 delete", "[enter] push"} {
+		if !strings.Contains(modal, want) {
+			t.Fatalf("modal view missing %q:\n%s", want, modal)
+		}
+	}
+	m, _ = press(t, m, "enter")
+	if m.mode != modeProgress {
+		t.Fatalf("mode after enter = %v, want progress", m.mode)
+	}
+	rawDone := m.opCmd()
+	done, ok := rawDone.(opDoneMsg)
+	if !ok {
+		t.Fatalf("op Cmd returned %T, want opDoneMsg", rawDone)
+	}
+	if done.err != nil || done.result.Uploaded != 1 || done.result.Deleted != 0 {
+		t.Fatalf("done = %+v err=%v, want uploaded 1 deleted 0", done.result, done.err)
+	}
+	f.mu.Lock()
+	gotPaths := append([]string(nil), f.pushPaths...)
+	gotDeletes := append([]string(nil), f.pushDeletes...)
+	f.mu.Unlock()
+	if len(gotPaths) != 1 || gotPaths[0] != "dir/keep.txt" {
+		t.Fatalf("backend Push paths = %v, want [dir/keep.txt]", gotPaths)
+	}
+	if len(gotDeletes) != 0 {
+		t.Fatalf("backend Push deletes = %v, want empty after N", gotDeletes)
+	}
+	updated, _ := m.Update(done)
+	m = updated.(Model)
+	if m.statusMsg != "push done: uploaded 1, deleted 0, failed 0" {
+		t.Fatalf("statusMsg = %q, want push done with deleted 0", m.statusMsg)
+	}
+}
+
+func TestDeleteConfirmNoWithOnlyDeletesIsNothingToPush(t *testing.T) {
+	f := newFakeBackend()
+	f.planFn = func(call, rootIndex int) ([]EntryDTO, error) {
+		return []EntryDTO{{RelPath: "gone.txt", Status: statusRemoteOnly, RemoteSize: 50}}, nil
+	}
+	m := newFakeHomeModel(t, f)
+	m = enterFakeRoot(t, m)
+	m, _ = press(t, m, "p")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("mode after p = %v, want delete confirm", m.mode)
+	}
+	if len(m.targets) != 0 {
+		t.Fatalf("upload targets = %d, want 0", len(m.targets))
+	}
+	m, _ = press(t, m, "n")
+	if m.mode != modeList {
+		t.Fatalf("mode after n = %v, want list", m.mode)
+	}
+	if m.statusMsg != "nothing to push" {
+		t.Fatalf("statusMsg = %q, want nothing to push", m.statusMsg)
+	}
+	if len(m.remoteDeletes) != 0 || m.deleteCandidates != nil || m.targets != nil {
+		t.Fatalf("n leaked state: deletes=%v candidates=%d targets=%d", m.remoteDeletes, len(m.deleteCandidates), len(m.targets))
+	}
+	f.mu.Lock()
+	calls := f.pushCalls
+	f.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("backend Push calls = %d, want 0", calls)
+	}
+}
+
+func TestDeleteConfirmEscCancelsWithoutCallingBackend(t *testing.T) {
+	f := newFakeBackend()
+	f.planFn = func(call, rootIndex int) ([]EntryDTO, error) {
+		return []EntryDTO{
+			{RelPath: "dir/keep.txt", Status: statusLocalOnly, LocalSize: 100},
+			{RelPath: "dir/gone.txt", Status: statusRemoteOnly, RemoteSize: 50},
+		}, nil
+	}
+	m := newFakeHomeModel(t, f)
+	m = enterFakeRoot(t, m)
+	m, _ = press(t, m, "space")
+	if got := len(m.selectedFiles()); got != 2 {
+		t.Fatalf("selected = %d, want 2", got)
+	}
+	m, _ = press(t, m, "p")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("mode after p = %v, want delete confirm", m.mode)
+	}
+	m, _ = press(t, m, "esc")
+	if m.mode != modeList {
+		t.Fatalf("mode after esc = %v, want list", m.mode)
+	}
+	if len(m.remoteDeletes) != 0 || m.deleteCandidates != nil || m.targets != nil {
+		t.Fatalf("esc leaked state: deletes=%v candidates=%d targets=%d", m.remoteDeletes, len(m.deleteCandidates), len(m.targets))
+	}
+	if m.statusMsg != "" {
+		t.Fatalf("statusMsg after esc = %q, want empty", m.statusMsg)
+	}
+	if got := len(m.selectedFiles()); got != 2 {
+		t.Fatalf("esc changed selection: selected=%d, want 2", got)
+	}
+	f.mu.Lock()
+	calls := f.pushCalls
+	f.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("backend Push calls = %d, want 0", calls)
+	}
+}
+
+func TestDeleteConfirmScopeFollowsSelection(t *testing.T) {
+	f := newFakeBackend()
+	f.planFn = func(call, rootIndex int) ([]EntryDTO, error) {
+		return []EntryDTO{
+			{RelPath: "keep.txt", Status: statusLocalOnly, LocalSize: 100},
+			{RelPath: "gone.txt", Status: statusRemoteOnly, RemoteSize: 50},
+			{RelPath: "other.txt", Status: statusLocalOnly, LocalSize: 30},
+		}, nil
+	}
+	m := newFakeHomeModel(t, f)
+	m = enterFakeRoot(t, m)
+	m, _ = press(t, m, "space") // select keep.txt only
+	if sel := m.selectedFiles(); len(sel) != 1 || sel[0].path != "keep.txt" {
+		t.Fatalf("selected = %+v, want only keep.txt", sel)
+	}
+	m, _ = press(t, m, "p")
+	if m.mode != modeModal {
+		t.Fatalf("p with only local-only selected mode = %v, want modal (no delete confirm)", m.mode)
+	}
+	if len(m.deleteCandidates) != 0 || len(m.remoteDeletes) != 0 {
+		t.Fatalf("selection without remote-only offered deletes: candidates=%d deletes=%v", len(m.deleteCandidates), m.remoteDeletes)
+	}
+	if view := stripANSIForTest(viewOf(m)); !strings.Contains(view, "0 delete") {
+		t.Fatalf("modal should show 0 delete when sibling remote-only is out of scope:\n%s", view)
+	}
+	m, _ = press(t, m, "esc")
+	m, _ = press(t, m, "space") // deselect keep.txt
+	if got := len(m.selectedFiles()); got != 0 {
+		t.Fatalf("deselect left selected=%d, want 0", got)
+	}
+	m, _ = press(t, m, "j") // cursor on gone.txt
+	if n, ok := m.currentNode(); !ok || n.path != "gone.txt" {
+		t.Fatalf("cursor node = %+v, want gone.txt", n)
+	}
+	m, _ = press(t, m, "space")
+	if sel := m.selectedFiles(); len(sel) != 1 || sel[0].path != "gone.txt" {
+		t.Fatalf("selected = %+v, want only gone.txt", sel)
+	}
+	m, _ = press(t, m, "p")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("p with remote-only selected mode = %v, want delete confirm", m.mode)
+	}
+	if len(m.targets) != 0 {
+		t.Fatalf("upload targets = %d, want 0", len(m.targets))
+	}
+	if len(m.deleteCandidates) != 1 || m.deleteCandidates[0].path != "gone.txt" {
+		t.Fatalf("delete candidates = %+v, want only gone.txt", m.deleteCandidates)
+	}
+	plain := stripANSIForTest(viewOf(m))
+	for _, want := range []string{"1 file(s) missing locally but still in remote manifest", "gone.txt"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("delete confirm missing %q:\n%s", want, plain)
+		}
+	}
+	if strings.Contains(plain, "keep.txt") {
+		t.Fatalf("delete confirm listed non-candidate keep.txt:\n%s", plain)
+	}
+	m, _ = press(t, m, "n")
+	if m.mode != modeList || m.statusMsg != "nothing to push" {
+		t.Fatalf("n with only deletes mode=%v statusMsg=%q, want list/nothing to push", m.mode, m.statusMsg)
+	}
+	f.mu.Lock()
+	calls := f.pushCalls
+	f.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("backend Push calls = %d, want 0", calls)
+	}
+}
+
+func TestDeleteOnlyPushRealReachesDoneAndClears(t *testing.T) {
+	f := newFakeBackend()
+	f.planFn = func(call, rootIndex int) ([]EntryDTO, error) {
+		return []EntryDTO{{RelPath: "gone.txt", Status: statusRemoteOnly, RemoteSize: 50}}, nil
+	}
+	m := newFakeHomeModel(t, f)
+	m = enterFakeRoot(t, m)
+	if n, ok := m.currentNode(); !ok || n.path != "gone.txt" {
+		t.Fatalf("cursor node = %+v, want gone.txt", n)
+	}
+	m, _ = press(t, m, "p")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("mode after p = %v, want delete confirm", m.mode)
+	}
+	m, _ = press(t, m, "Y")
+	if m.mode != modeModal {
+		t.Fatalf("mode after Y = %v, want modal", m.mode)
+	}
+	modal := stripANSIForTest(viewOf(m))
+	for _, want := range []string{"0 new", "0 overwrite", "1 delete", "[enter] push"} {
+		if !strings.Contains(modal, want) {
+			t.Fatalf("modal view missing %q:\n%s", want, modal)
+		}
+	}
+	m, _ = press(t, m, "enter")
+	if m.mode != modeProgress {
+		t.Fatalf("mode after enter = %v, want progress", m.mode)
+	}
+	if m.prog.total != 0 || len(m.targets) != 0 {
+		t.Fatalf("deletion-only progress total=%d targets=%d, want 0/0", m.prog.total, len(m.targets))
+	}
+	if m.opCmd == nil || m.readerCmd == nil {
+		t.Fatal("deletion-only push did not start op/reader Cmds")
+	}
+	rawDone := m.opCmd()
+	done, ok := rawDone.(opDoneMsg)
+	if !ok {
+		t.Fatalf("op Cmd returned %T, want opDoneMsg", rawDone)
+	}
+	if done.err != nil || done.result.Uploaded != 0 || done.result.Deleted != 1 || done.result.Failed != 0 {
+		t.Fatalf("done = %+v err=%v, want uploaded 0 deleted 1", done.result, done.err)
+	}
+	if msg := m.readerCmd(); msg != nil {
+		t.Fatalf("reader with total 0 after close produced %T, want nil", msg)
+	}
+	f.mu.Lock()
+	pushCalls := f.pushCalls
+	gotPaths := append([]string(nil), f.pushPaths...)
+	gotDeletes := append([]string(nil), f.pushDeletes...)
+	f.mu.Unlock()
+	if pushCalls != 1 {
+		t.Fatalf("backend Push calls = %d, want 1", pushCalls)
+	}
+	if len(gotPaths) != 0 {
+		t.Fatalf("backend Push paths = %v, want empty", gotPaths)
+	}
+	if len(gotDeletes) != 1 || gotDeletes[0] != "gone.txt" {
+		t.Fatalf("backend Push deletes = %v, want [gone.txt]", gotDeletes)
+	}
+	updated, cmd := m.Update(done)
+	m = updated.(Model)
+	if m.mode != modeList {
+		t.Fatalf("mode after opDone = %v, want list", m.mode)
+	}
+	if m.statusMsg != "push done: uploaded 0, deleted 1, failed 0" {
+		t.Fatalf("statusMsg = %q, want deleted-only push done summary", m.statusMsg)
+	}
+	if len(m.remoteDeletes) != 0 || m.deleteCandidates != nil || m.targets != nil {
+		t.Fatalf("opDone leaked state: deletes=%v candidates=%d targets=%d", m.remoteDeletes, len(m.deleteCandidates), len(m.targets))
+	}
+	m = runCmds(t, m, cmd)
+	if view := stripANSIForTest(viewOf(m)); !strings.Contains(view, "deleted 1") {
+		t.Fatalf("list view missing deleted count:\n%s", view)
+	}
+}
+
+func TestOpDoneClearsDeletesBeforeNextPush(t *testing.T) {
+	f := newFakeBackend()
+	f.planFn = func(call, rootIndex int) ([]EntryDTO, error) {
+		if call == 1 {
+			return []EntryDTO{
+				{RelPath: "dir/keep.txt", Status: statusLocalOnly, LocalSize: 100},
+				{RelPath: "dir/gone.txt", Status: statusRemoteOnly, RemoteSize: 50},
+			}, nil
+		}
+		return []EntryDTO{{RelPath: "dir/keep.txt", Status: statusLocalOnly, LocalSize: 100}}, nil
+	}
+	m := newFakeHomeModel(t, f)
+	m = enterFakeRoot(t, m)
+	m, _ = press(t, m, "p")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("mode after p = %v, want delete confirm", m.mode)
+	}
+	m, _ = press(t, m, "y")
+	m, _ = press(t, m, "enter")
+	if m.mode != modeProgress {
+		t.Fatalf("mode after enter = %v, want progress", m.mode)
+	}
+	rawDone := m.opCmd()
+	done, ok := rawDone.(opDoneMsg)
+	if !ok || done.err != nil || done.result.Uploaded != 1 || done.result.Deleted != 1 {
+		t.Fatalf("first op done = %T %+v err=%v, want uploaded 1 deleted 1", rawDone, done.result, done.err)
+	}
+	f.mu.Lock()
+	firstDeletes := append([]string(nil), f.pushDeletes...)
+	f.mu.Unlock()
+	if len(firstDeletes) != 1 || firstDeletes[0] != "dir/gone.txt" {
+		t.Fatalf("first Push deletes = %v, want [dir/gone.txt]", firstDeletes)
+	}
+	updated, cmd := m.Update(done)
+	m = updated.(Model)
+	if m.mode != modeList {
+		t.Fatalf("mode after first opDone = %v, want list", m.mode)
+	}
+	if len(m.remoteDeletes) != 0 || m.deleteCandidates != nil {
+		t.Fatalf("first opDone left delete state: deletes=%v candidates=%d", m.remoteDeletes, len(m.deleteCandidates))
+	}
+	m = runCmds(t, m, cmd)
+	m, _ = press(t, m, "p")
+	if m.mode != modeModal {
+		t.Fatalf("second p mode = %v, want modal (no remote-only left)", m.mode)
+	}
+	if len(m.remoteDeletes) != 0 {
+		t.Fatalf("second push started with stale deletes: %v", m.remoteDeletes)
+	}
+	if view := stripANSIForTest(viewOf(m)); !strings.Contains(view, "0 delete") {
+		t.Fatalf("second modal should show 0 delete:\n%s", view)
+	}
+	m, _ = press(t, m, "enter")
+	if m.mode != modeProgress {
+		t.Fatalf("second enter mode = %v, want progress", m.mode)
+	}
+	rawDone2 := m.opCmd()
+	done2, ok := rawDone2.(opDoneMsg)
+	if !ok || done2.err != nil || done2.result.Uploaded != 1 || done2.result.Deleted != 0 {
+		t.Fatalf("second op done = %T %+v err=%v, want uploaded 1 deleted 0", rawDone2, done2.result, done2.err)
+	}
+	f.mu.Lock()
+	secondDeletes := append([]string(nil), f.pushDeletes...)
+	pushCalls := f.pushCalls
+	f.mu.Unlock()
+	if len(secondDeletes) != 0 {
+		t.Fatalf("second Push deletes = %v, want empty (no stale deletes)", secondDeletes)
+	}
+	if pushCalls != 2 {
+		t.Fatalf("backend Push calls = %d, want 2", pushCalls)
+	}
+	updated, _ = m.Update(done2)
+	m = updated.(Model)
+	if m.statusMsg != "push done: uploaded 1, deleted 0, failed 0" {
+		t.Fatalf("second statusMsg = %q, want deleted 0", m.statusMsg)
+	}
+}
+
+func TestDeleteConfirmListsAtMostEightPaths(t *testing.T) {
+	f := newFakeBackend()
+	var entries []EntryDTO
+	for i := 0; i < 10; i++ {
+		entries = append(entries, EntryDTO{
+			RelPath:    fmt.Sprintf("remote-%02d.txt", i),
+			Status:     statusRemoteOnly,
+			RemoteSize: 10,
+		})
+	}
+	f.planFn = func(call, rootIndex int) ([]EntryDTO, error) { return entries, nil }
+	m := newFakeHomeModel(t, f)
+	m = enterFakeRoot(t, m)
+	m, _ = press(t, m, "a")
+	if got := len(m.selectedFiles()); got != 10 {
+		t.Fatalf("selected = %d, want 10", got)
+	}
+	m, _ = press(t, m, "p")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("mode after p = %v, want delete confirm", m.mode)
+	}
+	plain := stripANSIForTest(viewOf(m))
+	if !strings.Contains(plain, "10 file(s) missing locally but still in remote manifest") {
+		t.Fatalf("delete confirm missing total count:\n%s", plain)
+	}
+	for i := 0; i < 8; i++ {
+		want := fmt.Sprintf("remote-%02d.txt", i)
+		if !strings.Contains(plain, want) {
+			t.Fatalf("delete confirm missing %q:\n%s", want, plain)
+		}
+	}
+	for i := 8; i < 10; i++ {
+		bad := fmt.Sprintf("remote-%02d.txt", i)
+		if strings.Contains(plain, bad) {
+			t.Fatalf("delete confirm should cap listed paths, found %q:\n%s", bad, plain)
+		}
+	}
+	if !strings.Contains(plain, "... and 2 more") {
+		t.Fatalf("delete confirm missing overflow line:\n%s", plain)
+	}
+}
+
+func TestMockBackendPushReportsDeleted(t *testing.T) {
+	res, err := (MockBackend{}).Push(
+		context.Background(),
+		0,
+		[]string{"hallmark/references/typography.md"},
+		[]string{"hallmark/references/layout-grids.md"},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("MockBackend.Push: %v", err)
+	}
+	if res.Uploaded != 1 || res.Deleted != 1 || res.Failed != 0 {
+		t.Fatalf("MockBackend.Push result = %+v, want uploaded 1 deleted 1", res)
 	}
 }
 

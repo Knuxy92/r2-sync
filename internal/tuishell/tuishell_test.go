@@ -378,19 +378,109 @@ func TestSearchFilter(t *testing.T) {
 
 func TestPushModalFromCursorRow(t *testing.T) {
 	m := newListModel(t)
-	// No selection: cursor is on hallmark/ folder.
+	// No selection: cursor is on hallmark/ folder, which has a
+	// remote-only descendant so delete confirmation comes first.
 	m, _ = press(t, m, "p")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("mode after p = %v, want delete confirm", m.mode)
+	}
+	m, _ = press(t, m, "y")
 	if m.mode != modeModal {
-		t.Fatalf("mode after p = %v, want modal", m.mode)
+		t.Fatalf("mode after y = %v, want modal", m.mode)
 	}
 	if len(m.targets) == 0 {
 		t.Fatal("modal from folder cursor should collect descendant push targets")
 	}
 	view := viewOf(m)
-	for _, want := range []string{"Push to Skills/", "new", "overwrite", "0 delete", "[enter] push", "[esc] cancel"} {
+	for _, want := range []string{"Push to Skills/", "new", "overwrite", "1 delete", "[enter] push", "[esc] cancel"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("modal view missing %q:\n%s", want, view)
 		}
+	}
+}
+
+func TestMockDeleteConfirmKeepRemoteGoesToModalWithZeroDeletes(t *testing.T) {
+	m := newListModel(t)
+	m, _ = press(t, m, "p")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("mode after p = %v, want delete confirm", m.mode)
+	}
+	m, _ = press(t, m, "n")
+	if m.mode != modeModal {
+		t.Fatalf("mode after n = %v, want modal", m.mode)
+	}
+	if len(m.remoteDeletes) != 0 || m.deleteCandidates != nil {
+		t.Fatalf("n left delete state: deletes=%v candidates=%d", m.remoteDeletes, len(m.deleteCandidates))
+	}
+	if len(m.targets) == 0 {
+		t.Fatal("keep remote on folder with uploads should still open modal with upload targets")
+	}
+	modal := stripANSIForTest(viewOf(m))
+	for _, want := range []string{"Push to Skills/", "0 delete", "new", "overwrite", "[enter] push", "[esc] cancel"} {
+		if !strings.Contains(modal, want) {
+			t.Fatalf("modal view missing %q:\n%s", want, modal)
+		}
+	}
+}
+
+func TestMockDeleteOnlyFlowReachesResultAndClears(t *testing.T) {
+	m := newListModel(t)
+	target := "hallmark/references/layout-grids.md"
+	found := false
+	for i := 0; i < 200; i++ {
+		if n, ok := m.currentNode(); ok && !n.isDir && n.path == target {
+			found = true
+			break
+		}
+		m, _ = press(t, m, "j")
+	}
+	if !found {
+		t.Fatalf("cursor never reached remote-only mock file %s", target)
+	}
+	m, _ = press(t, m, "p")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("mode after p on remote-only file = %v, want delete confirm", m.mode)
+	}
+	plain := stripANSIForTest(viewOf(m))
+	for _, want := range []string{"1 file(s) missing locally but still in remote manifest", target} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("delete confirm missing %q:\n%s", want, plain)
+		}
+	}
+	m, _ = press(t, m, "y")
+	if m.mode != modeModal {
+		t.Fatalf("mode after y = %v, want modal", m.mode)
+	}
+	modal := stripANSIForTest(viewOf(m))
+	for _, want := range []string{"0 new", "0 overwrite", "1 delete", "[enter] push"} {
+		if !strings.Contains(modal, want) {
+			t.Fatalf("modal view missing %q:\n%s", want, modal)
+		}
+	}
+	m, cmd := press(t, m, "enter")
+	if m.mode != modeProgress {
+		t.Fatalf("mode after enter = %v, want progress", m.mode)
+	}
+	if m.prog.total != 0 || len(m.targets) != 0 {
+		t.Fatalf("deletion-only mock progress total=%d targets=%d, want 0/0", m.prog.total, len(m.targets))
+	}
+	if cmd == nil {
+		t.Fatal("deletion-only mock enter should schedule tick Cmd")
+	}
+	m, _ = feedTick(t, m)
+	if m.mode != modeResult {
+		t.Fatalf("mode after tick with total 0 = %v, want result", m.mode)
+	}
+	res := stripANSIForTest(viewOf(m))
+	if !strings.Contains(res, "push done") || !strings.Contains(res, "(mock)") {
+		t.Fatalf("deletion-only mock result view wrong:\n%s", res)
+	}
+	m, _ = press(t, m, "x")
+	if m.mode != modeList {
+		t.Fatalf("mode after result key = %v, want list", m.mode)
+	}
+	if len(m.remoteDeletes) != 0 || m.deleteCandidates != nil || m.targets != nil {
+		t.Fatalf("mock result exit leaked state: deletes=%v candidates=%d targets=%d", m.remoteDeletes, len(m.deleteCandidates), len(m.targets))
 	}
 }
 
@@ -413,8 +503,12 @@ func TestModalEscCancelsAndKeepsSelection(t *testing.T) {
 	m, _ = press(t, m, "a")
 	selBefore := len(m.selectedFiles())
 	m, _ = press(t, m, "p")
+	if m.mode != modeDeleteConfirm {
+		t.Fatalf("mode after p = %v, want delete confirm", m.mode)
+	}
+	m, _ = press(t, m, "y")
 	if m.mode != modeModal {
-		t.Fatalf("mode after p = %v, want modal", m.mode)
+		t.Fatalf("mode after y = %v, want modal", m.mode)
 	}
 	m, _ = press(t, m, "esc")
 	if m.mode != modeList {
@@ -423,11 +517,15 @@ func TestModalEscCancelsAndKeepsSelection(t *testing.T) {
 	if got := len(m.selectedFiles()); got != selBefore {
 		t.Fatalf("esc cancel changed selection: before=%d after=%d", selBefore, got)
 	}
+	if len(m.remoteDeletes) != 0 || m.deleteCandidates != nil || m.targets != nil {
+		t.Fatalf("esc in modal leaked delete state: deletes=%v candidates=%d targets=%d", m.remoteDeletes, len(m.deleteCandidates), len(m.targets))
+	}
 }
 
 func TestModalEnterStartsProgressAndTickAdvances(t *testing.T) {
 	m := newListModel(t)
 	m, _ = press(t, m, "p")
+	m, _ = press(t, m, "y")
 	m, cmd := press(t, m, "enter")
 	if m.mode != modeProgress {
 		t.Fatalf("mode after enter in modal = %v, want progress", m.mode)
@@ -459,6 +557,7 @@ func TestModalEnterStartsProgressAndTickAdvances(t *testing.T) {
 func TestProgressEscStopsToResultThenAnyKeyBack(t *testing.T) {
 	m := newListModel(t)
 	m, _ = press(t, m, "p")
+	m, _ = press(t, m, "y")
 	m, _ = press(t, m, "enter")
 	m, _ = feedTick(t, m)
 	m, _ = press(t, m, "esc")
@@ -478,6 +577,7 @@ func TestProgressCompletesWithDeterministicLottieFailure(t *testing.T) {
 	m := newListModel(t)
 	m, _ = press(t, m, "a")
 	m, _ = press(t, m, "p")
+	m, _ = press(t, m, "y")
 	m, _ = press(t, m, "enter")
 	for i := 0; i < 200 && m.mode == modeProgress; i++ {
 		m, _ = feedTick(t, m)

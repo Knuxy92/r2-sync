@@ -77,6 +77,7 @@ type ProgressDTO struct {
 type OpResult struct {
 	Uploaded    int
 	Downloaded  int
+	Deleted     int
 	Failed      int
 	FailedPaths []string
 }
@@ -105,7 +106,7 @@ type ShareProgressDTO struct {
 type Backend interface {
 	Home(ctx context.Context) (HomeData, error)
 	Plan(ctx context.Context, rootIndex int) ([]EntryDTO, error)
-	Push(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error)
+	Push(ctx context.Context, rootIndex int, paths []string, deletes []string, onProgress func(ProgressDTO)) (OpResult, error)
 	Pull(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error)
 	Setup(ctx context.Context) (SetupData, error)
 	SaveSetup(ctx context.Context, values map[string]string) error
@@ -194,8 +195,13 @@ func (MockBackend) Plan(ctx context.Context, rootIndex int) ([]EntryDTO, error) 
 	return out, nil
 }
 
-func (b MockBackend) Push(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error) {
-	return b.runMockOp(ctx, rootIndex, paths, onProgress, actionPush)
+func (b MockBackend) Push(ctx context.Context, rootIndex int, paths []string, deletes []string, onProgress func(ProgressDTO)) (OpResult, error) {
+	res, err := b.runMockOp(ctx, rootIndex, paths, onProgress, actionPush)
+	if err != nil {
+		return res, err
+	}
+	res.Deleted = len(deletes)
+	return res, nil
 }
 
 func (b MockBackend) Pull(ctx context.Context, rootIndex int, paths []string, onProgress func(ProgressDTO)) (OpResult, error) {

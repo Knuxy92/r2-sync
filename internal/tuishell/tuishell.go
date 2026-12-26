@@ -108,6 +108,7 @@ type screenMode int
 const (
 	modeHome screenMode = iota
 	modeList
+	modeDeleteConfirm
 	modeModal
 	modeProgress
 	modeResult
@@ -280,11 +281,13 @@ type Model struct {
 	homeNotice        string
 	homeConfigWarning string
 
-	mode       screenMode
-	action     actionKind
-	targets    []*node
-	prog       progressState
-	resultText string
+	mode             screenMode
+	action           actionKind
+	targets          []*node
+	deleteCandidates []*node
+	remoteDeletes    []string
+	prog             progressState
+	resultText       string
 
 	searching bool
 	showDiff  bool
@@ -994,6 +997,25 @@ func (m Model) collectTargets(action actionKind) []*node {
 	return out
 }
 
+// collectDeleteCandidates returns remote-only files in the same scope
+// push uses: the selected files when any are selected, otherwise the
+// descendants of the current node.
+func (m Model) collectDeleteCandidates() []*node {
+	var base []*node
+	if sel := m.selectedFiles(); len(sel) > 0 {
+		base = sel
+	} else if n, ok := m.currentNode(); ok {
+		base = descendantFiles(n)
+	}
+	var out []*node
+	for _, f := range base {
+		if f.status == statusRemoteOnly {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -1102,6 +1124,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.mode = modeList
 		m.prog.current = ""
 		m.targets = nil
+		m.deleteCandidates = nil
+		m.remoteDeletes = nil
 		m.resultText = ""
 		switch {
 		case msg.cancelled:
@@ -1111,7 +1135,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case msg.action == actionPull:
 			m.statusMsg = fmt.Sprintf("pull done: downloaded %d, failed %d", msg.result.Downloaded, msg.result.Failed)
 		default:
-			m.statusMsg = fmt.Sprintf("push done: uploaded %d, failed %d", msg.result.Uploaded, msg.result.Failed)
+			m.statusMsg = fmt.Sprintf("push done: uploaded %d, deleted %d, failed %d", msg.result.Uploaded, msg.result.Deleted, msg.result.Failed)
 		}
 		return m, m.forcePlanCmd(msg.rootIdx)
 	case shareProgressMsg:
@@ -1229,6 +1253,7 @@ func (m *Model) startOpCmd() tea.Cmd {
 	for i, t := range m.targets {
 		paths[i] = t.path
 	}
+	deletes := append([]string(nil), m.remoteDeletes...)
 	ctx, cancel := context.WithCancel(context.Background())
 	bufSize := 256
 	if len(paths)+16 > bufSize {
@@ -1275,7 +1300,7 @@ func (m *Model) startOpCmd() tea.Cmd {
 			if action == actionPull {
 				res, err = b.Pull(ctx, backendIdx, paths, cb)
 			} else {
-				res, err = b.Push(ctx, backendIdx, paths, cb)
+				res, err = b.Push(ctx, backendIdx, paths, deletes, cb)
 			}
 			cancelled := ctx.Err() != nil
 			close(done)
@@ -1938,12 +1963,42 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch m.mode {
+	case modeDeleteConfirm:
+		switch key {
+		case "q":
+			return m, tea.Quit
+		case "y", "Y":
+			m.remoteDeletes = make([]string, 0, len(m.deleteCandidates))
+			for _, f := range m.deleteCandidates {
+				m.remoteDeletes = append(m.remoteDeletes, f.path)
+			}
+			m.deleteCandidates = nil
+			m.mode = modeModal
+		case "n", "N":
+			m.deleteCandidates = nil
+			m.remoteDeletes = nil
+			if len(m.targets) == 0 {
+				m.mode = modeList
+				m.statusMsg = "nothing to push"
+				return m, nil
+			}
+			m.mode = modeModal
+		case "esc":
+			m.deleteCandidates = nil
+			m.remoteDeletes = nil
+			m.targets = nil
+			m.mode = modeList
+		}
+		return m, nil
 	case modeModal:
 		switch key {
 		case "q":
 			return m, tea.Quit
 		case "esc":
 			m.mode = modeList
+			m.targets = nil
+			m.deleteCandidates = nil
+			m.remoteDeletes = nil
 			return m, nil
 		case "enter":
 			m.mode = modeProgress
@@ -1984,6 +2039,8 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.mode = modeList
 		m.resultText = ""
 		m.targets = nil
+		m.deleteCandidates = nil
+		m.remoteDeletes = nil
 		return m, nil
 	}
 
@@ -2058,14 +2115,23 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "p":
 		m.action = actionPush
 		m.targets = m.collectTargets(actionPush)
-		if len(m.targets) == 0 {
+		m.deleteCandidates = m.collectDeleteCandidates()
+		m.remoteDeletes = nil
+		if len(m.targets) == 0 && len(m.deleteCandidates) == 0 {
+			m.deleteCandidates = nil
 			m.statusMsg = "nothing to push"
+			return m, nil
+		}
+		if len(m.deleteCandidates) > 0 {
+			m.mode = modeDeleteConfirm
 			return m, nil
 		}
 		m.mode = modeModal
 	case "P", "shift+p":
 		m.action = actionPull
 		m.targets = m.collectTargets(actionPull)
+		m.deleteCandidates = nil
+		m.remoteDeletes = nil
 		if len(m.targets) == 0 {
 			m.statusMsg = "nothing to pull"
 			return m, nil
@@ -2399,6 +2465,33 @@ func (m Model) modalCounts() (newN int, newSize int64, overN int, overSize int64
 	return newN, newSize, overN, overSize
 }
 
+func (m Model) deleteConfirmRender() string {
+	w := m.effectiveWidth()
+	n := len(m.deleteCandidates)
+	lines := []string{
+		m.headerLine(),
+		"",
+		truncateRunes("Deleted locally — delete from remote too?", w),
+		truncateRunes(fmt.Sprintf("%d file(s) missing locally but still in remote manifest", n), w),
+		"",
+	}
+	const maxShown = 8
+	for i, f := range m.deleteCandidates {
+		if i >= maxShown {
+			break
+		}
+		lines = append(lines, truncateRunes("  "+stripTerminalControl(f.path), w))
+	}
+	if n > maxShown {
+		lines = append(lines, truncateRunes(fmt.Sprintf("  ... and %d more", n-maxShown), w))
+	}
+	lines = append(lines,
+		"",
+		truncateRunes("[y] delete on remote   [n] keep remote   [esc] cancel", w),
+	)
+	return strings.Join(lines, "\n")
+}
+
 func (m Model) modalRender() string {
 	w := m.effectiveWidth()
 	prefix := ""
@@ -2409,7 +2502,15 @@ func (m Model) modalRender() string {
 	title := fmt.Sprintf("%s %s", m.action.titlePhrase(), prefix)
 	bodyNew := fmt.Sprintf("  %d new (%s)", newN, formatSize(newSize))
 	bodyOver := fmt.Sprintf("  %d overwrite (%s)", overN, formatSize(overSize))
-	bodyDel := "  0 delete"
+	deleteN := 0
+	if m.action == actionPush {
+		deleteN = len(m.remoteDeletes)
+	}
+	bodyDel := fmt.Sprintf("  %d delete", deleteN)
+	bodyDelStyled := ""
+	if deleteN > 0 {
+		bodyDelStyled = styleRed.Render(bodyDel)
+	}
 	bodyFoot := fmt.Sprintf("  [enter] %s   [esc] cancel", m.action.verbLower())
 
 	innerW := 44
@@ -2453,7 +2554,7 @@ func (m Model) modalRender() string {
 		top,
 		boxLine(bodyNew, ""),
 		boxLine(bodyOver, styleRed.Render(bodyOver)),
-		boxLine(bodyDel, ""),
+		boxLine(bodyDel, bodyDelStyled),
 		boxLine(bodyFoot, ""),
 		bottom,
 	}
@@ -2981,6 +3082,8 @@ func (m Model) render() string {
 	switch m.mode {
 	case modeHome:
 		return m.homeRender()
+	case modeDeleteConfirm:
+		return m.deleteConfirmRender()
 	case modeModal:
 		return m.modalRender()
 	case modeProgress:
