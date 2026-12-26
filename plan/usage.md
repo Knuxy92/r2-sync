@@ -43,13 +43,15 @@ TUI ซิงก์โฟลเดอร์ตั้งค่าขึ้น/ล
 - `[y] delete on remote` ทำเครื่องหมายลบแล้วไปหน้า Push confirm ปกติ ซึ่งแสดงจำนวนที่จะลบ กด `Enter` จึงลบ entry ออกจาก manifest และลบ object ที่ไม่มี entry อื่นใน manifest อ้าง SHA เดียวกันบน remote
 - `[n] keep remote` ไม่ลบ และไปหน้า Push confirm ต่อถ้ามีไฟล์ต้องอัปโหลด ไม่งั้นขึ้น `nothing to push`
 - `[esc] cancel` ยกเลิกโดยไม่มีอะไรเปลี่ยน
-- ค่าเริ่มต้นคือไม่ลบ: ลบได้เฉพาะเมื่อเลือก `[y] delete on remote` แล้วกด `Enter` ในหน้า Push confirm และลบเฉพาะ remote-only ในขอบเขตที่เลือก ไฟล์อื่นไม่กระทบ ส่วน object ที่ยังมี entry อื่นใน manifest อ้าง SHA เดียวกันจะถูกเก็บไว้; Pull ไม่ลบไฟล์; การลบ object ที่ไม่มี entry อ้างถึง (orphan cleanup) เป็นแบบ best-effort ต่อ SHA
-- ข้อความผลลัพธ์ Push แสดง `push done: uploaded X, deleted Y, failed Z`
-- หน้าจอ progress ของ Push นับรวมรายการที่จะลบ (total = upload + delete) และแสดง path ที่กำลังลบทีละรายการหลังเขียน manifest สำเร็จ; แถบ progress ใช้บล็อก `░▒▓█` (เขียว=เสร็จ, เหลือง=บางส่วน, เทา=ว่าง) ทั้งหน้า Push และ Share
+- ฝั่ง Pull: ขอบเขตเดียวกับ Push ถ้าในขอบเขตมีรายการ local-only (อยู่เครื่องนี้แต่ไม่มีใน manifest/remote — เช่นถูกลบจากเครื่องอื่นแล้ว หรือเป็นไฟล์ใหม่ที่ยังไม่เคย Push) จะเปิดหน้าจอยืนยันก่อน แสดงจำนวนกับรายการ path สูงสุด 8 + `... and N more` และมีตัวเลือก `[y] delete local`, `[n] keep local`, `[esc] cancel`
+- `[y] delete local` ทำเครื่องหมายลบแล้วไปหน้า Pull confirm ปกติ ซึ่งแสดงจำนวน delete; กด `Enter` จึงลบไฟล์ local-only ในขอบเขตนั้นออกจากเครื่อง (ไม่แตะ remote/manifest) และพยายามลบโฟลเดอร์ที่ว่างขึ้นแบบ best-effort; `[n] keep local` ไม่ลบ ไปต่อถ้ามีไฟล์ต้องโหลด ไม่งั้นขึ้น `nothing to pull`; `[esc] cancel` ยกเลิกโดยไม่มีอะไรเปลี่ยน
+- ค่าเริ่มต้นคือไม่ลบ: ลบได้เฉพาะเมื่อเลือก `[y]` ในหน้า delete confirm ของ action นั้นแล้วกด `Enter` ในหน้า Push/Pull confirm และลบเฉพาะ remote-only (Push) หรือ local-only (Pull) ในขอบเขตที่เลือก ไฟล์อื่นไม่กระทบ ส่วน object ที่ยังมี entry อื่นใน manifest อ้าง SHA เดียวกันจะถูกเก็บไว้; การลบ object ที่ไม่มี entry อ้างถึง (orphan cleanup) เป็นแบบ best-effort ต่อ SHA
+- ข้อความผลลัพธ์ Push แสดง `push done: uploaded X, deleted Y, failed Z` และ Pull แสดง `pull done: downloaded X, deleted Y, failed Z`
+- หน้าจอ progress ของ Push/Pull นับรวมรายการที่จะลบ (total = upload/download + delete) และแสดง path ที่กำลังทำทีละรายการ; แถบ progress ใช้บล็อก `░▒▓█` (เขียว=เสร็จ, เหลือง=บางส่วน, เทา=ว่าง) ทั้งหน้า Push/Pull และ Share
 - `q` ออก | สถานะ: synced / differs / local-only / remote-only, `MISSING-OBJ` = manifest ชี้ object ที่หาย
 
 ## ข้อจำกัด MVP (รู้ก่อนใช้)
-- Pull ไม่ลบไฟล์เลย; Push เขียนทับเฉพาะไฟล์ที่ differs และไฟล์ใหม่เท่านั้น การลบทำได้เฉพาะเมื่อเลือก `[y] delete on remote` แล้วกด `Enter` ในหน้า Push confirm และเกิดเฉพาะกับ remote-only ในขอบเขตที่เลือก (last-push-wins เมื่อกดยืนยัน); object ที่ยังมี entry อื่นใน manifest อ้าง SHA เดียวกันจะถูกเก็บไว้; orphan cleanup เป็นแบบ best-effort ต่อ SHA
+- Pull ลบเฉพาะ local-only ในขอบเขตที่เลือกเมื่อเลือก `[y] delete local` แล้วกด `Enter` ในหน้า Pull confirm (ไม่แตะ remote/manifest; local-only อาจเป็นไฟล์ใหม่ที่ยังไม่ Push จึงต้องยืนยันทุกครั้ง); Push เขียนทับเฉพาะไฟล์ที่ differs และไฟล์ใหม่เท่านั้น การลบ remote ทำได้เฉพาะเมื่อเลือก `[y] delete on remote` แล้วกด `Enter` ในหน้า Push confirm และเกิดเฉพาะกับ remote-only ในขอบเขตที่เลือก (last-push-wins เมื่อกดยืนยัน); object ที่ยังมี entry อื่นใน manifest อ้าง SHA เดียวกันจะถูกเก็บไว้; orphan cleanup เป็นแบบ best-effort ต่อ SHA
 - ไม่มีเข้ารหัส, ไม่มี auto-sync/watch, สร้าง bucket ให้ไม่ได้, ไม่รวม git
 - ไฟล์บน R2 เป็น plaintext: ใครเข้าถึง bucket/token ได้อ่านไฟล์ได้โดยตรง
 - ลิงก์แชร์เป็นแบบ anyone-with-link: ใครมีลิงก์ก็โหลดไฟล์ได้จนหมดอายุ ไม่ต้องมีบัญชี
