@@ -64,7 +64,7 @@ func TestBackendNilSafety(t *testing.T) {
 	if _, err := nb.Plan(ctx, 0); err == nil {
 		t.Error("nil backend Plan: want error, got nil")
 	}
-	if _, err := nb.Push(ctx, 0, []string{"a.txt"}, nil); err == nil {
+	if _, err := nb.Push(ctx, 0, []string{"a.txt"}, []string{"b.txt"}, nil); err == nil {
 		t.Error("nil backend Push: want error, got nil")
 	}
 	if _, err := nb.Pull(ctx, 0, []string{"a.txt"}, nil); err == nil {
@@ -85,7 +85,7 @@ func TestBackendNilSafety(t *testing.T) {
 	if _, err := b.Plan(ctx, 0); err == nil {
 		t.Error("nil-syncer Plan: want error, got nil")
 	}
-	if _, err := b.Push(ctx, 0, []string{"a.txt"}, nil); err == nil {
+	if _, err := b.Push(ctx, 0, []string{"a.txt"}, nil, nil); err == nil {
 		t.Error("nil-syncer Push: want error, got nil")
 	}
 	if _, err := b.Pull(ctx, 0, []string{"a.txt"}, nil); err == nil {
@@ -168,7 +168,7 @@ func TestBackendAuditLogAfterPushAndBestEffort(t *testing.T) {
 	}
 	b.envPath = filepath.Join(auditDir, ".env")
 
-	res, err := b.Push(ctx, 0, []string{"a.txt"}, nil)
+	res, err := b.Push(ctx, 0, []string{"a.txt"}, nil, nil)
 	if err != nil || res.Uploaded != 1 {
 		t.Fatalf("Push = %+v err=%v, want uploaded 1", res, err)
 	}
@@ -203,7 +203,7 @@ func TestBackendAuditLogAfterPushAndBestEffort(t *testing.T) {
 		t.Fatalf("remove audit dir: %v", err)
 	}
 	writeTestFile(t, filepath.Join(roots[0].LocalPath, "a.txt"), "aaa-v2")
-	res, err = b.Push(ctx, 0, []string{"a.txt"}, nil)
+	res, err = b.Push(ctx, 0, []string{"a.txt"}, nil, nil)
 	if err != nil || res.Uploaded != 1 {
 		t.Fatalf("Push after audit dir removal = %+v err=%v, want uploaded 1 (audit must be best-effort)", res, err)
 	}

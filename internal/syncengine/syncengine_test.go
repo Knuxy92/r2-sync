@@ -2007,3 +2007,735 @@ func TestManifestMergeKeepsExternallyAddedEntry(t *testing.T) {
 		t.Errorf("manifest missing a.txt after merge: %+v", m.Files)
 	}
 }
+
+func TestPushWithProgressSubsetDeleteRemovesRemoteOnlyAndOrphanObject(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{
+		"a.txt": "alpha",
+		"b.txt": "beta",
+		"c.txt": "gamma",
+	}, "Skills/")
+	v1 := hashByPath(scan(t, root))
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v1: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push v1: %v", err)
+	}
+	if err := os.Remove(filepath.Join(root.LocalPath, "b.txt")); err != nil {
+		t.Fatalf("remove b.txt: %v", err)
+	}
+	plan2, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v2: %v", err)
+	}
+	if e := planEntry(t, plan2, "b.txt"); e.Status != StatusRemoteOnly {
+		t.Fatalf("b.txt status = %q, want remote-only", e.Status)
+	}
+
+	var events []ProgressEvent
+	res, err := s.PushWithProgressSubsetDelete(ctx, plan2, nil, map[string]bool{"b.txt": true}, func(ev ProgressEvent) {
+		events = append(events, ev)
+	})
+	if err != nil {
+		t.Fatalf("push delete: %v", err)
+	}
+	if res.Deleted != 1 || res.Uploaded != 0 || res.Failed != 0 || res.Written != 1 {
+		t.Errorf("Result = %+v, want Deleted=1 Uploaded=0 Failed=0 Written=1", res)
+	}
+	if len(events) != 0 {
+		t.Errorf("events = %+v, want none (remote-only delete is not an upload)", events)
+	}
+
+	m, err := s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	if _, ok := findManifestEntry(m, "b.txt"); ok {
+		t.Errorf("manifest still has deleted b.txt: %+v", m.Files)
+	}
+	if len(m.Files) != 2 {
+		t.Fatalf("manifest files = %+v, want a.txt and c.txt only", m.Files)
+	}
+	for _, rel := range []string{"a.txt", "c.txt"} {
+		got, ok := findManifestEntry(m, rel)
+		if !ok || got.SHA256 != v1[rel].SHA256 || got.Size != v1[rel].Size {
+			t.Errorf("manifest %s = %+v (found=%v), want %s/%d", rel, got, ok, v1[rel].SHA256, v1[rel].Size)
+		}
+		if got := getBytes(t, fake, "Skills/objects/"+v1[rel].SHA256); len(got) == 0 {
+			t.Errorf("object for %s missing after unrelated delete", rel)
+		}
+	}
+	if _, err := fake.Get(ctx, "Skills/objects/"+v1["b.txt"].SHA256); !errors.Is(err, remote.ErrNotExist) {
+		t.Errorf("orphan object for b.txt Get err = %v, want ErrNotExist", err)
+	}
+
+	plan3, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff after delete: %v", err)
+	}
+	for _, e := range plan3.Entries {
+		if e.RelPath == "b.txt" {
+			t.Errorf("b.txt reappeared in plan after delete: %+v", e)
+		}
+	}
+}
+
+func TestPushWithProgressSubsetDeleteMergeDropsDeletedAndKeepsExternal(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{"a.txt": "alpha", "gone.txt": "gone-content"}, "Skills/")
+	v1 := hashByPath(scan(t, root))
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v1: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push v1: %v", err)
+	}
+
+	// Another writer adds an entry that still references the SHA of the
+	// path we are about to delete; the writeManifest merge must keep that
+	// external entry (and orphan cleanup must keep the shared object).
+	cur, err := s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load current manifest: %v", err)
+	}
+	cur.Files = append(cur.Files, ManifestEntry{Path: "external-copy.txt", SHA256: v1["gone.txt"].SHA256, Size: v1["gone.txt"].Size})
+	putManifestDirect(t, fake, "Skills/", *cur)
+
+	if err := os.Remove(filepath.Join(root.LocalPath, "gone.txt")); err != nil {
+		t.Fatalf("remove gone.txt: %v", err)
+	}
+	plan2, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v2: %v", err)
+	}
+	if e := planEntry(t, plan2, "gone.txt"); e.Status != StatusRemoteOnly {
+		t.Fatalf("gone.txt status = %q, want remote-only", e.Status)
+	}
+
+	res, err := s.PushWithProgressSubsetDelete(ctx, plan2, nil, map[string]bool{"gone.txt": true}, nil)
+	if err != nil {
+		t.Fatalf("push delete: %v", err)
+	}
+	if res.Deleted != 1 || res.Written != 1 {
+		t.Errorf("Result = %+v, want Deleted=1 Written=1", res)
+	}
+
+	m, err := s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest after delete: %v", err)
+	}
+	if _, ok := findManifestEntry(m, "gone.txt"); ok {
+		t.Errorf("merge resurrected deleted gone.txt: %+v", m.Files)
+	}
+	if got, ok := findManifestEntry(m, "external-copy.txt"); !ok || got.SHA256 != v1["gone.txt"].SHA256 || got.Size != v1["gone.txt"].Size {
+		t.Errorf("external-copy.txt = %+v (found=%v), want preserved %s/%d", got, ok, v1["gone.txt"].SHA256, v1["gone.txt"].Size)
+	}
+	if got, ok := findManifestEntry(m, "a.txt"); !ok || got.SHA256 != v1["a.txt"].SHA256 {
+		t.Errorf("a.txt = %+v (found=%v), want preserved %s", got, ok, v1["a.txt"].SHA256)
+	}
+	if len(m.Files) != 2 {
+		t.Errorf("manifest files = %+v, want a.txt and external-copy.txt only", m.Files)
+	}
+	// The deleted SHA is still referenced by external-copy.txt: object stays.
+	if got := getBytes(t, fake, "Skills/objects/"+v1["gone.txt"].SHA256); string(got) != "gone-content" {
+		t.Errorf("shared object content = %q, want kept for external-copy.txt", got)
+	}
+}
+
+func TestPushWithProgressSubsetDeleteKeepsSharedSHAAndDeletesOrphan(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{
+		"keep.txt":        "shared",
+		"gone-shared.txt": "shared",
+		"gone-unique.txt": "unique",
+		"stay.txt":        "stay",
+	}, "Skills/")
+	v1 := hashByPath(scan(t, root))
+	if v1["keep.txt"].SHA256 != v1["gone-shared.txt"].SHA256 {
+		t.Fatalf("test setup: keep.txt and gone-shared.txt must share a SHA")
+	}
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v1: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push v1: %v", err)
+	}
+	if err := os.Remove(filepath.Join(root.LocalPath, "gone-shared.txt")); err != nil {
+		t.Fatalf("remove gone-shared.txt: %v", err)
+	}
+	if err := os.Remove(filepath.Join(root.LocalPath, "gone-unique.txt")); err != nil {
+		t.Fatalf("remove gone-unique.txt: %v", err)
+	}
+	plan2, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v2: %v", err)
+	}
+	if e := planEntry(t, plan2, "gone-shared.txt"); e.Status != StatusRemoteOnly {
+		t.Fatalf("gone-shared.txt status = %q, want remote-only", e.Status)
+	}
+	if e := planEntry(t, plan2, "gone-unique.txt"); e.Status != StatusRemoteOnly {
+		t.Fatalf("gone-unique.txt status = %q, want remote-only", e.Status)
+	}
+
+	res, err := s.PushWithProgressSubsetDelete(ctx, plan2, nil, map[string]bool{"gone-shared.txt": true, "gone-unique.txt": true}, nil)
+	if err != nil {
+		t.Fatalf("push delete: %v", err)
+	}
+	if res.Deleted != 2 || res.Uploaded != 0 || res.Written != 1 {
+		t.Errorf("Result = %+v, want Deleted=2 Uploaded=0 Written=1", res)
+	}
+	m, err := s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	if _, ok := findManifestEntry(m, "gone-shared.txt"); ok {
+		t.Errorf("manifest still has gone-shared.txt: %+v", m.Files)
+	}
+	if _, ok := findManifestEntry(m, "gone-unique.txt"); ok {
+		t.Errorf("manifest still has gone-unique.txt: %+v", m.Files)
+	}
+	if len(m.Files) != 2 {
+		t.Fatalf("manifest files = %+v, want keep.txt and stay.txt only", m.Files)
+	}
+	// Shared with keep.txt: object must remain.
+	if got := getBytes(t, fake, "Skills/objects/"+v1["keep.txt"].SHA256); string(got) != "shared" {
+		t.Errorf("shared object content = %q, want kept", got)
+	}
+	// Unique to the deleted entry: object must be gone.
+	if _, err := fake.Get(ctx, "Skills/objects/"+v1["gone-unique.txt"].SHA256); !errors.Is(err, remote.ErrNotExist) {
+		t.Errorf("unique orphan object Get err = %v, want ErrNotExist", err)
+	}
+	if got := getBytes(t, fake, "Skills/objects/"+v1["stay.txt"].SHA256); string(got) != "stay" {
+		t.Errorf("stay object content = %q, want kept", got)
+	}
+	plan3, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff after delete: %v", err)
+	}
+	for _, e := range plan3.Entries {
+		if e.RelPath == "gone-shared.txt" || e.RelPath == "gone-unique.txt" {
+			t.Errorf("deleted path %s reappeared in plan: %+v", e.RelPath, e)
+		}
+		if e.RelPath == "keep.txt" && (e.Status != StatusSynced || e.RemoteObjectMissing) {
+			t.Errorf("keep.txt after deleting shared peer = %+v, want synced with object present", e)
+		}
+	}
+}
+
+func TestPushWithProgressSubsetDeleteRemoteOnlyMissingObject(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{"a.txt": "alpha", "missing.txt": "vanished"}, "Skills/")
+	v1 := hashByPath(scan(t, root))
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v1: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push v1: %v", err)
+	}
+	if err := os.Remove(filepath.Join(root.LocalPath, "missing.txt")); err != nil {
+		t.Fatalf("remove missing.txt: %v", err)
+	}
+	if err := fake.Delete(ctx, "Skills/objects/"+v1["missing.txt"].SHA256); err != nil {
+		t.Fatalf("delete object: %v", err)
+	}
+	plan2, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v2: %v", err)
+	}
+	if e := planEntry(t, plan2, "missing.txt"); e.Status != StatusRemoteOnly || !e.RemoteObjectMissing {
+		t.Fatalf("missing.txt entry = %+v, want remote-only with RemoteObjectMissing", e)
+	}
+	manifestBefore := getBytes(t, fake, "Skills/manifest.json")
+
+	// Not deleting it keeps the existing fatal missing-object guard.
+	if _, err := s.PushWithProgressSubsetDelete(ctx, plan2, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "missing.txt") {
+		t.Fatalf("push without delete err = %v, want missing-object error naming missing.txt", err)
+	}
+	if after := getBytes(t, fake, "Skills/manifest.json"); !bytes.Equal(after, manifestBefore) {
+		t.Errorf("manifest changed despite missing-object fatal error")
+	}
+
+	res, err := s.PushWithProgressSubsetDelete(ctx, plan2, nil, map[string]bool{"missing.txt": true}, nil)
+	if err != nil {
+		t.Fatalf("push deleting missing-object remote-only: %v, want success", err)
+	}
+	if res.Deleted != 1 || res.Written != 1 {
+		t.Errorf("Result = %+v, want Deleted=1 Written=1", res)
+	}
+	m, err := s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	if len(m.Files) != 1 || m.Files[0].Path != "a.txt" {
+		t.Errorf("manifest files = %+v, want only a.txt", m.Files)
+	}
+}
+
+func TestPushWithProgressSubsetDeleteIgnoresNonRemoteOnlyPaths(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{
+		"a.txt":        "a-v1",
+		"d.txt":        "d-v1",
+		"keep-rem.txt": "remote-keep",
+	}, "Skills/")
+	v1 := hashByPath(scan(t, root))
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v1: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push v1: %v", err)
+	}
+	writeFiles(t, root.LocalPath, map[string]string{
+		"d.txt": "d-v2-longer",
+		"n.txt": "n-new",
+	})
+	if err := os.Remove(filepath.Join(root.LocalPath, "keep-rem.txt")); err != nil {
+		t.Fatalf("remove keep-rem.txt: %v", err)
+	}
+	v2 := hashByPath(scan(t, root))
+	plan2, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v2: %v", err)
+	}
+	wantStatus := map[string]Status{
+		"a.txt":        StatusSynced,
+		"d.txt":        StatusDiffers,
+		"n.txt":        StatusLocalOnly,
+		"keep-rem.txt": StatusRemoteOnly,
+	}
+	for rel, want := range wantStatus {
+		if got := planEntry(t, plan2, rel).Status; got != want {
+			t.Fatalf("status %s = %q, want %q", rel, got, want)
+		}
+	}
+
+	// Synced, differs, local-only, and unknown paths are all ignored.
+	deletes := map[string]bool{
+		"a.txt":     true,
+		"d.txt":     true,
+		"n.txt":     true,
+		"ghost.txt": true,
+	}
+	res, err := s.PushWithProgressSubsetDelete(ctx, plan2, nil, deletes, nil)
+	if err != nil {
+		t.Fatalf("push: %v", err)
+	}
+	if res.Deleted != 0 || res.Uploaded != 2 || res.Failed != 0 || res.Written != 1 {
+		t.Errorf("Result = %+v, want Deleted=0 Uploaded=2 Failed=0 Written=1", res)
+	}
+	m, err := s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	wantManifest := map[string]localtree.Entry{
+		"a.txt":        v1["a.txt"],
+		"d.txt":        v2["d.txt"],
+		"n.txt":        v2["n.txt"],
+		"keep-rem.txt": v1["keep-rem.txt"],
+	}
+	if len(m.Files) != len(wantManifest) {
+		t.Fatalf("manifest files = %+v, want %d entries", m.Files, len(wantManifest))
+	}
+	for rel, want := range wantManifest {
+		got, ok := findManifestEntry(m, rel)
+		if !ok || got.SHA256 != want.SHA256 || got.Size != want.Size {
+			t.Errorf("manifest %s = %+v (found=%v), want %s/%d", rel, got, ok, want.SHA256, want.Size)
+		}
+	}
+	for _, rel := range []string{"a.txt", "d.txt", "n.txt", "keep-rem.txt"} {
+		if _, err := fake.Get(ctx, "Skills/objects/"+wantManifest[rel].SHA256); err != nil {
+			t.Errorf("object for %s missing after ignored deletes: %v", rel, err)
+		}
+	}
+}
+
+func TestPushWithProgressSubsetDeleteIgnoredDeleteDoesNotBypassMissingCheck(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{"a.txt": "alpha", "rem.txt": "remote-only-missing"}, "Skills/")
+	v1 := hashByPath(scan(t, root))
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v1: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push v1: %v", err)
+	}
+	if err := os.Remove(filepath.Join(root.LocalPath, "rem.txt")); err != nil {
+		t.Fatalf("remove rem.txt: %v", err)
+	}
+	if err := fake.Delete(ctx, "Skills/objects/"+v1["rem.txt"].SHA256); err != nil {
+		t.Fatalf("delete object: %v", err)
+	}
+	plan2, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v2: %v", err)
+	}
+	manifestBefore := getBytes(t, fake, "Skills/manifest.json")
+	// Deletes lists only a synced path and an unknown path; rem.txt is not
+	// effectively deleted, so its missing object must still be fatal.
+	res, err := s.PushWithProgressSubsetDelete(ctx, plan2, nil, map[string]bool{"a.txt": true, "ghost.txt": true}, nil)
+	if err == nil || !strings.Contains(err.Error(), "rem.txt") {
+		t.Fatalf("err = %v, want missing-object error naming rem.txt", err)
+	}
+	if res.Deleted != 0 || res.Written != 0 {
+		t.Errorf("Result = %+v, want Deleted=0 Written=0 on fatal error", res)
+	}
+	if after := getBytes(t, fake, "Skills/manifest.json"); !bytes.Equal(after, manifestBefore) {
+		t.Errorf("manifest changed despite missing-object fatal error")
+	}
+}
+
+func TestPushWithProgressSubsetDeleteCombinedUploadAndDelete(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{
+		"keep.txt": "keep",
+		"gone.txt": "gone",
+		"diff.txt": "diff-v1",
+	}, "Skills/")
+	v1 := hashByPath(scan(t, root))
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v1: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push v1: %v", err)
+	}
+	writeFiles(t, root.LocalPath, map[string]string{
+		"diff.txt": "diff-v2-longer",
+		"new.txt":  "new-content",
+	})
+	if err := os.Remove(filepath.Join(root.LocalPath, "gone.txt")); err != nil {
+		t.Fatalf("remove gone.txt: %v", err)
+	}
+	v2 := hashByPath(scan(t, root))
+	plan2, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v2: %v", err)
+	}
+
+	rec := &eventRecorder{}
+	res, err := s.PushWithProgressSubsetDelete(ctx, plan2,
+		map[string]bool{"diff.txt": true, "new.txt": true},
+		map[string]bool{"gone.txt": true},
+		rec.record)
+	if err != nil {
+		t.Fatalf("combined push: %v", err)
+	}
+	if res.Uploaded != 2 || res.Deleted != 1 || res.Failed != 0 || res.Written != 1 {
+		t.Errorf("Result = %+v, want Uploaded=2 Deleted=1 Failed=0 Written=1", res)
+	}
+	events := rec.all()
+	if len(events) != 2 {
+		t.Fatalf("events = %+v, want 2 upload events", events)
+	}
+	assertEventDoneSet(t, events, 2)
+	byRel := eventsByPath(events)
+	for _, rel := range []string{"diff.txt", "new.txt"} {
+		if ev, ok := byRel[rel]; !ok || ev.Err != nil {
+			t.Errorf("event for %s = %+v (found=%v), want success", rel, ev, ok)
+		}
+	}
+
+	m, err := s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	wantManifest := map[string]localtree.Entry{
+		"keep.txt": v1["keep.txt"],
+		"diff.txt": v2["diff.txt"],
+		"new.txt":  v2["new.txt"],
+	}
+	if len(m.Files) != len(wantManifest) {
+		t.Fatalf("manifest files = %+v, want keep.txt, diff.txt, new.txt", m.Files)
+	}
+	for rel, want := range wantManifest {
+		got, ok := findManifestEntry(m, rel)
+		if !ok || got.SHA256 != want.SHA256 || got.Size != want.Size {
+			t.Errorf("manifest %s = %+v (found=%v), want %s/%d", rel, got, ok, want.SHA256, want.Size)
+		}
+	}
+	if _, ok := findManifestEntry(m, "gone.txt"); ok {
+		t.Errorf("manifest still has deleted gone.txt: %+v", m.Files)
+	}
+	if _, err := fake.Get(ctx, "Skills/objects/"+v1["gone.txt"].SHA256); !errors.Is(err, remote.ErrNotExist) {
+		t.Errorf("orphan gone.txt object Get err = %v, want ErrNotExist", err)
+	}
+	for _, rel := range []string{"keep.txt", "diff.txt", "new.txt"} {
+		if _, err := fake.Get(ctx, "Skills/objects/"+wantManifest[rel].SHA256); err != nil {
+			t.Errorf("object for %s missing: %v", rel, err)
+		}
+	}
+}
+
+func TestPushWithProgressSubsetDeleteCancelKeepsManifestAndObjects(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{
+		"a.txt":    "alpha-v1",
+		"gone.txt": "gone",
+		"keep.txt": "keep",
+	}, "Skills/")
+	v1 := hashByPath(scan(t, root))
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v1: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push v1: %v", err)
+	}
+	manifestBefore := getBytes(t, fake, "Skills/manifest.json")
+
+	writeFiles(t, root.LocalPath, manyFiles(20, "cancel-%02d"))
+	writeFiles(t, root.LocalPath, map[string]string{"a.txt": "alpha-v2-longer"})
+	if err := os.Remove(filepath.Join(root.LocalPath, "gone.txt")); err != nil {
+		t.Fatalf("remove gone.txt: %v", err)
+	}
+	plan2, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v2: %v", err)
+	}
+
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var once sync.Once
+	rec := &eventRecorder{}
+	res, err := s.PushWithProgressSubsetDelete(cctx, plan2, nil, map[string]bool{"gone.txt": true}, func(ev ProgressEvent) {
+		rec.record(ev)
+		once.Do(cancel)
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if res.Written != 0 || res.Deleted != 0 {
+		t.Errorf("Result = %+v, want Written=0 Deleted=0 on cancel", res)
+	}
+	if len(rec.all()) < 1 {
+		t.Errorf("events = %+v, want at least the cancelling event", rec.all())
+	}
+	if after := getBytes(t, fake, "Skills/manifest.json"); !bytes.Equal(after, manifestBefore) {
+		t.Errorf("manifest changed despite cancel")
+	}
+	if got := getBytes(t, fake, "Skills/objects/"+v1["gone.txt"].SHA256); string(got) != "gone" {
+		t.Errorf("gone.txt object = %q after cancel, want untouched", got)
+	}
+	m, err := s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest after cancel: %v", err)
+	}
+	if _, ok := findManifestEntry(m, "gone.txt"); !ok {
+		t.Errorf("gone.txt missing from manifest after cancel: %+v", m.Files)
+	}
+}
+
+// noDeleteRemote exposes only remote.Remote (no Delete method), so the
+// engine must skip orphan cleanup without panicking.
+type noDeleteRemote struct {
+	fake *remote.Fake
+}
+
+var _ remote.Remote = (*noDeleteRemote)(nil)
+
+func (r *noDeleteRemote) List(ctx context.Context, prefix string) ([]remote.Object, error) {
+	return r.fake.List(ctx, prefix)
+}
+
+func (r *noDeleteRemote) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	return r.fake.Get(ctx, key)
+}
+
+func (r *noDeleteRemote) Put(ctx context.Context, key string, body io.Reader, size int64) error {
+	return r.fake.Put(ctx, key, body, size)
+}
+
+func TestPushWithProgressSubsetDeleteNilDeleterRemote(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(&noDeleteRemote{fake: fake})
+	if _, ok := s.Remote.(remote.Deleter); ok {
+		t.Fatal("test setup: noDeleteRemote must not implement remote.Deleter")
+	}
+	root := makeRoot(t, map[string]string{"a.txt": "alpha", "gone.txt": "gone"}, "Skills/")
+	v1 := hashByPath(scan(t, root))
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v1: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push v1: %v", err)
+	}
+	if err := os.Remove(filepath.Join(root.LocalPath, "gone.txt")); err != nil {
+		t.Fatalf("remove gone.txt: %v", err)
+	}
+	plan2, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v2: %v", err)
+	}
+
+	res, err := s.PushWithProgressSubsetDelete(ctx, plan2, nil, map[string]bool{"gone.txt": true}, nil)
+	if err != nil {
+		t.Fatalf("push delete without Deleter: %v", err)
+	}
+	if res.Deleted != 1 || res.Written != 1 {
+		t.Errorf("Result = %+v, want Deleted=1 Written=1", res)
+	}
+	m, err := s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	if len(m.Files) != 1 || m.Files[0].Path != "a.txt" {
+		t.Errorf("manifest files = %+v, want only a.txt", m.Files)
+	}
+	// Without a Deleter the object cannot be removed and must be left alone.
+	if got := getBytes(t, fake, "Skills/objects/"+v1["gone.txt"].SHA256); string(got) != "gone" {
+		t.Errorf("gone.txt object = %q, want left in place when remote has no Deleter", got)
+	}
+}
+
+func TestCleanupOrphanObjectsNilDeleterAndCancelledContext(t *testing.T) {
+	ctx := context.Background()
+	// nil deleter: no panic, no work.
+	cleanupOrphanObjects(ctx, nil, []string{"Skills/objects/" + strings.Repeat("a", 64)})
+
+	fake := remote.NewFake()
+	key := "Skills/objects/" + strings.Repeat("b", 64)
+	if err := fake.Put(ctx, key, strings.NewReader("orphan"), 6); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	cleanupOrphanObjects(cctx, fake, []string{key})
+	if _, err := fake.Get(ctx, key); !errors.Is(err, remote.ErrNotExist) {
+		t.Errorf("object Get err = %v, want ErrNotExist (cleanup must ignore cancelled ctx)", err)
+	}
+}
+
+func TestPushWithProgressSubsetWrapperPreservesRemoteOnly(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{"a.txt": "alpha", "e.txt": "echo"}, "Skills/")
+	v1 := hashByPath(scan(t, root))
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v1: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push v1: %v", err)
+	}
+	writeFiles(t, root.LocalPath, map[string]string{"b.txt": "bravo"})
+	if err := os.Remove(filepath.Join(root.LocalPath, "e.txt")); err != nil {
+		t.Fatalf("remove e.txt: %v", err)
+	}
+	plan2, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v2: %v", err)
+	}
+	if e := planEntry(t, plan2, "e.txt"); e.Status != StatusRemoteOnly {
+		t.Fatalf("e.txt status = %q, want remote-only", e.Status)
+	}
+
+	res, err := s.PushWithProgressSubset(ctx, plan2, map[string]bool{"b.txt": true}, nil)
+	if err != nil {
+		t.Fatalf("wrapper push: %v", err)
+	}
+	if res.Uploaded != 1 || res.Deleted != 0 || res.Written != 1 {
+		t.Errorf("Result = %+v, want Uploaded=1 Deleted=0 Written=1", res)
+	}
+	m, err := s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	if got, ok := findManifestEntry(m, "e.txt"); !ok || got.SHA256 != v1["e.txt"].SHA256 {
+		t.Errorf("wrapper dropped remote-only e.txt: %+v (found=%v)", got, ok)
+	}
+	if got := getBytes(t, fake, "Skills/objects/"+v1["e.txt"].SHA256); string(got) != "echo" {
+		t.Errorf("e.txt object = %q, want preserved by wrapper", got)
+	}
+
+	// The new method with nil deletes behaves identically.
+	res, err = s.PushWithProgressSubsetDelete(ctx, plan2, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("nil-deletes push: %v", err)
+	}
+	if res.Deleted != 0 {
+		t.Errorf("Deleted = %d with nil deletes, want 0", res.Deleted)
+	}
+	m, err = s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	if _, ok := findManifestEntry(m, "e.txt"); !ok {
+		t.Errorf("nil deletes dropped remote-only e.txt: %+v", m.Files)
+	}
+}
+
+func TestPushWithProgressSubsetDeleteNormalizesUppercaseSHA(t *testing.T) {
+	ctx := context.Background()
+	fake := remote.NewFake()
+	s := NewSyncer(fake)
+	root := makeRoot(t, map[string]string{"a.txt": "alpha", "gone.txt": "gone"}, "Skills/")
+	v1 := hashByPath(scan(t, root))
+	plan, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v1: %v", err)
+	}
+	if _, err := s.Push(ctx, plan); err != nil {
+		t.Fatalf("push v1: %v", err)
+	}
+	if err := os.Remove(filepath.Join(root.LocalPath, "gone.txt")); err != nil {
+		t.Fatalf("remove gone.txt: %v", err)
+	}
+	plan2, err := s.Diff(ctx, root, scan(t, root))
+	if err != nil {
+		t.Fatalf("diff v2: %v", err)
+	}
+	found := false
+	for i := range plan2.Entries {
+		if plan2.Entries[i].RelPath == "gone.txt" {
+			plan2.Entries[i].RemoteSHA256 = strings.ToUpper(plan2.Entries[i].RemoteSHA256)
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("gone.txt not in plan2")
+	}
+
+	res, err := s.PushWithProgressSubsetDelete(ctx, plan2, nil, map[string]bool{"gone.txt": true}, nil)
+	if err != nil {
+		t.Fatalf("push delete with uppercase plan SHA: %v", err)
+	}
+	if res.Deleted != 1 {
+		t.Errorf("Deleted = %d, want 1", res.Deleted)
+	}
+	m, err := s.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	if len(m.Files) != 1 || m.Files[0].Path != "a.txt" {
+		t.Errorf("manifest files = %+v, want only a.txt", m.Files)
+	}
+	if _, err := fake.Get(ctx, "Skills/objects/"+v1["gone.txt"].SHA256); !errors.Is(err, remote.ErrNotExist) {
+		t.Errorf("orphan object Get err = %v, want ErrNotExist (candidate SHA must be lowercased)", err)
+	}
+}

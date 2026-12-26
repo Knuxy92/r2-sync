@@ -138,7 +138,7 @@ func TestBackendPushSubsetOnlyListedFile(t *testing.T) {
 	ctx := context.Background()
 
 	// Full push first so a.txt and sub/b.txt are synced in the manifest.
-	res, err := b.Push(ctx, 0, []string{"a.txt", "sub/b.txt"}, nil)
+	res, err := b.Push(ctx, 0, []string{"a.txt", "sub/b.txt"}, nil, nil)
 	if err != nil {
 		t.Fatalf("Push full: %v", err)
 	}
@@ -167,7 +167,7 @@ func TestBackendPushSubsetOnlyListedFile(t *testing.T) {
 	writeTestFile(t, filepath.Join(roots[0].LocalPath, "c.txt"), "ccc-new")
 
 	var events []tuishell.ProgressDTO
-	res, err = b.Push(ctx, 0, []string{"a.txt"}, func(d tuishell.ProgressDTO) { events = append(events, d) })
+	res, err = b.Push(ctx, 0, []string{"a.txt"}, nil, func(d tuishell.ProgressDTO) { events = append(events, d) })
 	if err != nil {
 		t.Fatalf("Push subset: %v", err)
 	}
@@ -445,7 +445,7 @@ func TestBackendHomeSetupNeededWhenConfigIncomplete(t *testing.T) {
 	if _, err := b.Plan(ctx, 0); err == nil || err.Error() != "R2 not configured" {
 		t.Errorf("Plan error = %v, want %q", err, "R2 not configured")
 	}
-	if _, err := b.Push(ctx, 0, []string{"a.txt"}, nil); err == nil || err.Error() != "R2 not configured" {
+	if _, err := b.Push(ctx, 0, []string{"a.txt"}, nil, nil); err == nil || err.Error() != "R2 not configured" {
 		t.Errorf("Push error = %v, want %q", err, "R2 not configured")
 	}
 	if _, err := b.Pull(ctx, 0, []string{"a.txt"}, nil); err == nil || err.Error() != "R2 not configured" {
@@ -701,5 +701,120 @@ func TestBackendShareAndDeleteShare(t *testing.T) {
 	}
 	if err := b.DeleteShare(context.Background(), res.Key); err == nil || err.Error() != "R2 not configured" {
 		t.Errorf("DeleteShare without config = %v, want R2 not configured", err)
+	}
+}
+
+func TestBackendPushWithDeletesRemovesRemoteOnly(t *testing.T) {
+	b, syncer, _, roots := setupBackend(t)
+	ctx := context.Background()
+	fake, ok := syncer.Remote.(*remote.Fake)
+	if !ok {
+		t.Fatalf("syncer.Remote = %T, want *remote.Fake", syncer.Remote)
+	}
+
+	res, err := b.Push(ctx, 0, []string{"a.txt", "sub/b.txt"}, nil, nil)
+	if err != nil {
+		t.Fatalf("initial Push: %v", err)
+	}
+	if res.Uploaded != 2 || res.Deleted != 0 {
+		t.Fatalf("initial Push result = %+v, want Uploaded=2 Deleted=0", res)
+	}
+	before, err := syncer.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	var bEntry syncengine.ManifestEntry
+	for _, f := range before.Files {
+		if f.Path == "sub/b.txt" {
+			bEntry = f
+		}
+	}
+	if bEntry.SHA256 == "" {
+		t.Fatalf("manifest before delete missing sub/b.txt: %+v", before.Files)
+	}
+
+	if err := os.Remove(filepath.Join(roots[0].LocalPath, "sub", "b.txt")); err != nil {
+		t.Fatalf("remove local sub/b.txt: %v", err)
+	}
+
+	// Whitespace and empty delete entries are trimmed/ignored; a.txt is
+	// synced, so listing it in deletes must be ignored by the engine.
+	var events []tuishell.ProgressDTO
+	res, err = b.Push(ctx, 0, nil, []string{" sub/b.txt ", "", "   ", "a.txt"}, func(d tuishell.ProgressDTO) {
+		events = append(events, d)
+	})
+	if err != nil {
+		t.Fatalf("Push with deletes: %v", err)
+	}
+	if res.Deleted != 1 || res.Uploaded != 0 || res.Failed != 0 {
+		t.Errorf("Push result = %+v, want Deleted=1 Uploaded=0 Failed=0", res)
+	}
+	if len(events) != 0 {
+		t.Errorf("events = %+v, want none for deletion-only Push", events)
+	}
+
+	after, err := syncer.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest after delete: %v", err)
+	}
+	if len(after.Files) != 1 || after.Files[0].Path != "a.txt" {
+		t.Errorf("manifest after delete = %+v, want only a.txt", after.Files)
+	}
+	if _, err := fake.Get(ctx, "Skills/objects/"+bEntry.SHA256); !errors.Is(err, remote.ErrNotExist) {
+		t.Errorf("orphan object for sub/b.txt Get err = %v, want ErrNotExist", err)
+	}
+	dtos, err := b.Plan(ctx, 0)
+	if err != nil {
+		t.Fatalf("Plan after delete: %v", err)
+	}
+	for _, d := range dtos {
+		if d.RelPath == "sub/b.txt" {
+			t.Errorf("Plan still lists deleted sub/b.txt: %+v", d)
+		}
+	}
+}
+
+func TestBackendPushNilAndEmptyDeletesPreservesRemoteOnly(t *testing.T) {
+	b, syncer, _, roots := setupBackend(t)
+	ctx := context.Background()
+	if _, err := b.Push(ctx, 0, []string{"a.txt", "sub/b.txt"}, nil, nil); err != nil {
+		t.Fatalf("initial Push: %v", err)
+	}
+	if err := os.Remove(filepath.Join(roots[0].LocalPath, "sub", "b.txt")); err != nil {
+		t.Fatalf("remove local sub/b.txt: %v", err)
+	}
+
+	res, err := b.Push(ctx, 0, []string{"a.txt"}, nil, nil)
+	if err != nil {
+		t.Fatalf("Push with nil deletes: %v", err)
+	}
+	if res.Deleted != 0 || res.Uploaded != 0 {
+		t.Errorf("nil deletes result = %+v, want Deleted=0 Uploaded=0", res)
+	}
+	res, err = b.Push(ctx, 0, nil, []string{}, nil)
+	if err != nil {
+		t.Fatalf("Push with empty deletes: %v", err)
+	}
+	if res.Deleted != 0 {
+		t.Errorf("empty deletes Deleted = %d, want 0", res.Deleted)
+	}
+	res, err = b.Push(ctx, 0, nil, []string{"a.txt"}, nil)
+	if err != nil {
+		t.Fatalf("Push with synced path in deletes: %v", err)
+	}
+	if res.Deleted != 0 {
+		t.Errorf("synced-path deletes Deleted = %d, want 0", res.Deleted)
+	}
+
+	m, err := syncer.LoadManifest(ctx, "Skills/")
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	got := make(map[string]bool, len(m.Files))
+	for _, f := range m.Files {
+		got[f.Path] = true
+	}
+	if len(m.Files) != 2 || !got["a.txt"] || !got["sub/b.txt"] {
+		t.Errorf("manifest files = %+v, want a.txt and sub/b.txt preserved", m.Files)
 	}
 }

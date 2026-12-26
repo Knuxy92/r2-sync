@@ -3,9 +3,11 @@
 //
 // Remote layout per (normalized) prefix: a manifest at prefix+"manifest.json"
 // listing every file by slash RelPath and SHA-256, plus content-addressed
-// file contents at prefix+"objects/"+sha256hex. Push never deletes remote
-// state: remote-only entries are preserved in the new manifest. Errors name
-// only paths/keys, never credential values.
+// file contents at prefix+"objects/"+sha256hex. Legacy Push never deletes
+// remote state: remote-only entries are preserved in the new manifest.
+// PushWithProgressSubsetDelete can drop explicitly selected remote-only
+// entries from the manifest and best-effort delete objects no longer
+// referenced by it. Errors name only paths/keys, never credential values.
 package syncengine
 
 import (
@@ -23,6 +25,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"r2-sync/internal/config"
 	"r2-sync/internal/localtree"
@@ -71,13 +74,16 @@ type Plan struct {
 }
 
 // Result counts work actually performed. Push sets Downloaded to 0 and
-// Written to 1 when the new manifest was written; Pull counts each file
-// downloaded and written locally. Failed and FailedPaths are filled by the
-// WithProgress modes, which continue past per-file failures; the legacy
-// abort-on-first-error Push/Pull leave them zero.
+// Written to 1 when the new manifest was written; Deleted counts
+// remote-only manifest entries removed by PushWithProgressSubsetDelete.
+// Pull counts each file downloaded and written locally. Failed and
+// FailedPaths are filled by the WithProgress modes, which continue past
+// per-file failures; the legacy abort-on-first-error Push/Pull leave them
+// zero.
 type Result struct {
 	Uploaded    int
 	Downloaded  int
+	Deleted     int
 	Written     int
 	Failed      int
 	FailedPaths []string
@@ -359,13 +365,17 @@ func isPushActionable(e PlanEntry) bool {
 
 // buildManifestFiles assembles the new manifest from the full plan. A
 // failed local-only entry is omitted; a failed or unselected differs or
-// synced-missing entry keeps its previous remote SHA-256/size.
-func buildManifestFiles(plan Plan, only map[string]bool, failed func(string) bool) []ManifestEntry {
+// synced-missing entry keeps its previous remote SHA-256/size; a
+// remote-only entry in deletes is omitted.
+func buildManifestFiles(plan Plan, only map[string]bool, deletes map[string]bool, failed func(string) bool) []ManifestEntry {
 	files := make([]ManifestEntry, 0, len(plan.Entries))
 	for _, e := range plan.Entries {
 		unselected := only != nil && !only[e.RelPath]
 		switch {
 		case e.Status == StatusRemoteOnly:
+			if deletes[e.RelPath] {
+				continue
+			}
 			files = append(files, ManifestEntry{Path: e.RelPath, SHA256: e.RemoteSHA256, Size: e.RemoteSize})
 		case e.Status == StatusLocalOnly && (failed(e.RelPath) || unselected):
 			continue
@@ -380,18 +390,23 @@ func buildManifestFiles(plan Plan, only map[string]bool, failed func(string) boo
 }
 
 // writeManifest re-reads the current manifest and merges files over it by
-// path (entries absent from this round are preserved), then writes the
-// union. A missing current manifest counts as empty; any other re-read
-// error aborts without writing. Residual race: another writer can still
-// write between this re-read and the Put below; accepted for a
-// single-user tool.
-func (s *Syncer) writeManifest(ctx context.Context, prefix string, files []ManifestEntry) error {
+// path: entries absent from this round are preserved, except paths in
+// deletes which are dropped before files is overlaid (so a stale current
+// entry cannot resurrect a deleted path; files wins when a path appears in
+// both). It returns the final sorted entry list written. A missing current
+// manifest counts as empty; any other re-read error aborts without
+// writing. Residual race: another writer can still write between this
+// re-read and the Put below; accepted for a single-user tool.
+func (s *Syncer) writeManifest(ctx context.Context, prefix string, files []ManifestEntry, deletes map[string]bool) ([]ManifestEntry, error) {
 	current, err := s.LoadManifest(ctx, prefix)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	merged := make(map[string]ManifestEntry, len(current.Files)+len(files))
 	for _, f := range current.Files {
+		if deletes[f.Path] {
+			continue
+		}
 		merged[f.Path] = f
 	}
 	for _, f := range files {
@@ -404,13 +419,78 @@ func (s *Syncer) writeManifest(ctx context.Context, prefix string, files []Manif
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	data, err := json.Marshal(Manifest{Version: manifestVersion, Files: out})
 	if err != nil {
-		return fmt.Errorf("sync: encode manifest: %w", err)
+		return nil, fmt.Errorf("sync: encode manifest: %w", err)
 	}
 	key := manifestKey(prefix)
 	if err := s.Remote.Put(ctx, key, bytes.NewReader(data), int64(len(data))); err != nil {
-		return fmt.Errorf("sync: write manifest %q: %w", key, err)
+		return nil, fmt.Errorf("sync: write manifest %q: %w", key, err)
 	}
-	return nil
+	return out, nil
+}
+
+// effectiveDeletes filters deletes down to paths whose plan entry is
+// remote-only: any other path (synced, differs, local-only, or absent
+// from plan) is ignored and can never be deleted. It returns the
+// effective path set and the matching plan entries.
+func effectiveDeletes(plan Plan, deletes map[string]bool) (map[string]bool, []PlanEntry) {
+	if len(deletes) == 0 {
+		return nil, nil
+	}
+	eff := make(map[string]bool)
+	var entries []PlanEntry
+	for _, e := range plan.Entries {
+		if e.Status == StatusRemoteOnly && deletes[e.RelPath] {
+			eff[e.RelPath] = true
+			entries = append(entries, e)
+		}
+	}
+	return eff, entries
+}
+
+// orphanObjectKeys returns the object keys of deleted entries whose
+// content is not referenced by any entry of the final merged manifest.
+// SHAs are normalized to lowercase and deduplicated; an invalid SHA is
+// never treated as an orphan.
+func orphanObjectKeys(prefix string, deleted []PlanEntry, final []ManifestEntry) []string {
+	referenced := make(map[string]bool, len(final))
+	for _, f := range final {
+		sha := strings.ToLower(f.SHA256)
+		if norm, err := normalizeSHA256(f.SHA256); err == nil {
+			sha = norm
+		}
+		referenced[sha] = true
+	}
+	seen := make(map[string]bool, len(deleted))
+	var keys []string
+	for _, e := range deleted {
+		sha, err := normalizeSHA256(e.RemoteSHA256)
+		if err != nil || referenced[sha] || seen[sha] {
+			continue
+		}
+		seen[sha] = true
+		keys = append(keys, objectKey(prefix, sha))
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// cleanupOrphanObjects best-effort deletes orphaned object keys after the
+// manifest Put succeeded. It runs on a bounded context detached from ctx
+// cancellation (matching share cleanup) so cleanup still finishes when
+// ctx is cancelled right after the manifest write; delete errors are
+// ignored because the manifest is already committed.
+func cleanupOrphanObjects(ctx context.Context, deleter remote.Deleter, keys []string) {
+	if deleter == nil || len(keys) == 0 {
+		return
+	}
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	for _, key := range keys {
+		if dctx.Err() != nil {
+			return
+		}
+		_ = deleter.Delete(dctx, key)
+	}
 }
 
 // Push uploads the content of every local-only and differing entry whose
@@ -421,10 +501,16 @@ func (s *Syncer) writeManifest(ctx context.Context, prefix string, files []Manif
 // errors and the old manifest is left untouched. Push aborts on the first
 // per-file error.
 func (s *Syncer) Push(ctx context.Context, plan Plan) (Result, error) {
-	return s.push(ctx, plan, nil, nil, false)
+	return s.push(ctx, plan, nil, nil, nil, false)
 }
 
-// PushWithProgressSubset is the parallel continue-on-error Push with
+// PushWithProgressSubset is PushWithProgressSubsetDelete with nil deletes:
+// remote-only entries are always preserved.
+func (s *Syncer) PushWithProgressSubset(ctx context.Context, plan Plan, only map[string]bool, onProgress func(ProgressEvent)) (Result, error) {
+	return s.PushWithProgressSubsetDelete(ctx, plan, only, nil, onProgress)
+}
+
+// PushWithProgressSubsetDelete is the parallel continue-on-error Push with
 // per-file progress events over a selected subset of a full plan: only
 // actionable entries whose RelPath is in only (non-nil) are uploaded and
 // reported (Total counts just those). The manifest is always built from
@@ -436,15 +522,26 @@ func (s *Syncer) Push(ctx context.Context, plan Plan) (Result, error) {
 // processing continues; fatal conditions (missing remote-only object,
 // manifest write failure, cancellation) still return an error and leave
 // the old manifest untouched.
-func (s *Syncer) PushWithProgressSubset(ctx context.Context, plan Plan, only map[string]bool, onProgress func(ProgressEvent)) (Result, error) {
-	return s.push(ctx, plan, only, onProgress, true)
+//
+// Paths in deletes are honored only when their plan entry is remote-only;
+// any other path (synced, differs, local-only, or absent from plan) is
+// ignored, so a non-remote-only path can never be deleted. Deleting a
+// remote-only entry skips the missing-object fatal check for it, omits it
+// from the new manifest (also across the writeManifest merge), counts it
+// in Result.Deleted, and after the manifest Put succeeds best-effort
+// deletes its object when no entry of the final merged manifest still
+// references that SHA-256 and the remote implements remote.Deleter.
+// Cleanup uses a bounded context independent of ctx cancellation and its
+// errors never fail the Push.
+func (s *Syncer) PushWithProgressSubsetDelete(ctx context.Context, plan Plan, only map[string]bool, deletes map[string]bool, onProgress func(ProgressEvent)) (Result, error) {
+	return s.push(ctx, plan, only, deletes, onProgress, true)
 }
 
-func (s *Syncer) push(ctx context.Context, plan Plan, only map[string]bool, onProgress func(ProgressEvent), continueOnError bool) (Result, error) {
+func (s *Syncer) push(ctx context.Context, plan Plan, only map[string]bool, deletes map[string]bool, onProgress func(ProgressEvent), continueOnError bool) (Result, error) {
 	// continueOnError always dispatches to the parallel mode above this
 	// sequential body, so no continue-on-error arm is reachable here.
 	if continueOnError {
-		return s.pushParallel(ctx, plan, only, onProgress)
+		return s.pushParallel(ctx, plan, only, deletes, onProgress)
 	}
 	if err := s.checkRemote(); err != nil {
 		return Result{}, err
@@ -484,8 +581,8 @@ func (s *Syncer) push(ctx context.Context, plan Plan, only map[string]bool, onPr
 		}
 	}
 
-	files := buildManifestFiles(plan, only, func(string) bool { return false })
-	if err := s.writeManifest(ctx, prefix, files); err != nil {
+	files := buildManifestFiles(plan, only, nil, func(string) bool { return false })
+	if _, err := s.writeManifest(ctx, prefix, files, nil); err != nil {
 		return result, err
 	}
 	result.Written = 1
@@ -859,12 +956,16 @@ type parallelPushJob struct {
 // share one SHA-256 upload once (the first in plan order); duplicates
 // resolve from that primary's outcome so Result and the manifest match
 // the sequential result. Manifest assembly after every worker has joined
-// uses the same rules as the sequential push.
-func (s *Syncer) pushParallel(ctx context.Context, plan Plan, only map[string]bool, onProgress func(ProgressEvent)) (Result, error) {
+// uses the same rules as the sequential push. deletes filters to
+// remote-only plan entries; those entries skip the missing-object check,
+// are dropped from the manifest, and their orphaned objects are cleaned
+// up best-effort after the manifest Put succeeds.
+func (s *Syncer) pushParallel(ctx context.Context, plan Plan, only map[string]bool, deletes map[string]bool, onProgress func(ProgressEvent)) (Result, error) {
 	if err := s.checkRemote(); err != nil {
 		return Result{}, err
 	}
 	prefix := plan.Root.RemotePrefix
+	effDeletes, deleted := effectiveDeletes(plan, deletes)
 	inSubset := func(e PlanEntry) bool { return only == nil || only[e.RelPath] }
 	total := 0
 	for _, e := range plan.Entries {
@@ -975,17 +1076,29 @@ func (s *Syncer) pushParallel(ctx context.Context, plan Plan, only map[string]bo
 		if e.Status != StatusRemoteOnly {
 			continue
 		}
+		if effDeletes[e.RelPath] {
+			continue
+		}
 		if !objectPresent(present, e.RemoteSHA256, e.RemoteSize) {
 			return state.result(), fmt.Errorf("sync: remote-only file %q references missing object %q; refusing to write manifest", e.RelPath, objectKey(prefix, e.RemoteSHA256))
 		}
 	}
 
-	files := buildManifestFiles(plan, only, func(rel string) bool { return state.hasFailed(rel) })
-	if err := s.writeManifest(ctx, prefix, files); err != nil {
+	files := buildManifestFiles(plan, only, effDeletes, func(rel string) bool { return state.hasFailed(rel) })
+	final, err := s.writeManifest(ctx, prefix, files, effDeletes)
+	if err != nil {
 		return state.result(), err
 	}
 	result := state.result()
+	result.Deleted = len(deleted)
 	result.Written = 1
+	if len(deleted) > 0 {
+		var deleter remote.Deleter
+		if d, ok := s.Remote.(remote.Deleter); ok {
+			deleter = d
+		}
+		cleanupOrphanObjects(ctx, deleter, orphanObjectKeys(prefix, deleted, final))
+	}
 	return result, nil
 }
 

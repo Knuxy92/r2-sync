@@ -466,7 +466,7 @@ func subsetPlan(plan syncengine.Plan, paths []string) syncengine.Plan {
 	return syncengine.Plan{Root: plan.Root, Entries: entries}
 }
 
-func (b *backend) Push(ctx context.Context, rootIndex int, paths []string, onProgress func(tuishell.ProgressDTO)) (tuishell.OpResult, error) {
+func (b *backend) Push(ctx context.Context, rootIndex int, paths []string, deletes []string, onProgress func(tuishell.ProgressDTO)) (tuishell.OpResult, error) {
 	if b == nil {
 		return tuishell.OpResult{}, errBackendNotInitialized
 	}
@@ -491,9 +491,16 @@ func (b *backend) Push(ctx context.Context, rootIndex int, paths []string, onPro
 	for _, p := range paths {
 		only[p] = true
 	}
+	delSet := make(map[string]bool, len(deletes))
+	for _, d := range deletes {
+		if trimmed := strings.TrimSpace(d); trimmed != "" {
+			delSet[trimmed] = true
+		}
+	}
 	// Full plan + only: engine uploads just the subset but builds the
 	// manifest from the full plan, so unselected files are not dropped.
-	res, err := b.syncer.PushWithProgressSubset(ctx, plan, only, func(ev syncengine.ProgressEvent) {
+	// The engine honors deletes only for remote-only plan entries.
+	res, err := b.syncer.PushWithProgressSubsetDelete(ctx, plan, only, delSet, func(ev syncengine.ProgressEvent) {
 		if onProgress != nil {
 			onProgress(b.progressDTO(ev))
 		}
@@ -558,6 +565,7 @@ func opResult(res syncengine.Result) tuishell.OpResult {
 	return tuishell.OpResult{
 		Uploaded:    res.Uploaded,
 		Downloaded:  res.Downloaded,
+		Deleted:     res.Deleted,
 		Failed:      res.Failed,
 		FailedPaths: res.FailedPaths,
 	}
