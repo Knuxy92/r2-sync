@@ -574,3 +574,12 @@ Steps: (1) test matrix ubuntu+windows: gofmt (Linux), go vet, go test -count=1 .
 Check: workflow valid, run บน master เขียวทุก job (test 2 OS + build 2 target), artifact ครบ; ไม่สร้าง tag/release จริงในรอบนี้
 Must not touch: app source, .env, tags/releases เดิม
 Status: implement + push -> watch CI
+
+#### Round 30 ผล (main-verified PASS)
+- สร้าง .github/workflows/ci-cd.yml: trigger push master/tags v*/pull_request/workflow_dispatch; job test matrix ubuntu-latest + windows-latest (gofmt เฉพาะ Linux, go vet, go test -count=1 ./...); job build (needs test) matrix windows/amd64 -> r2-sync.exe, linux/amd64 -> r2-sync-linux-amd64 + .tar.gz (chmod +x ใน tar, CGO_ENABLED=0, -trimpath -ldflags="-s -w"), upload-artifact@v7; job release (needs build, เฉพาะ tag v*, contents: write) download-artifact@v8 pattern r2-sync-* merge-multiple, sha256sum -> SHA256SUMS, gh release create/upload พร้อม generated notes + install instructions (chmod/tar), prerelease ถ้า tag มี '-'
+- ใช้ actions/checkout@v7, setup-go@v6 (go-version-file: go.mod, cache), upload-artifact@v7, download-artifact@v8 ตาม docs ปัจจุบัน
+- README: อัปเดตวิธีโหลด Linux เป็น tar.gz/chmod + ระบุ release สร้างอัตโนมัติจาก tag v*
+- Push 2 commits: d967e6a fix(sync) (งาน Round 29 ที่ค้าง) + ef98bb6 ci: add GitHub Actions test, build and release workflow
+- ตรวจ GitHub Actions run 51983494523 (push ef98bb6): Test (ubuntu-latest) PASS, Test (windows-latest) PASS, Build windows/amd64 PASS, Build linux/amd64 PASS, Publish release skipped (ไม่ใช่ tag) — CI/CD ทำงานจริง
+- ยังไม่ทดสอบ release job กับ tag จริง (ไม่สร้าง tag/release ในรอบนี้); ไม่มี secret ใน workflow ใช้ github.token เท่านั้น
+Next: เมื่อต้องการปล่อยเวอร์ชัน: git tag vX.Y.Z && git push origin vX.Y.Z -> workflow test/build/release อัตโนมัติ
