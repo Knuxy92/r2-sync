@@ -18,6 +18,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+
+	"r2-sync/internal/clipboard"
 )
 
 var (
@@ -223,6 +225,12 @@ type shareDeleteDoneMsg struct {
 	err error
 }
 
+type shareCopyDoneMsg struct {
+	seq    int
+	method string
+	err    error
+}
+
 type setupFieldState struct {
 	key      string
 	label    string
@@ -309,24 +317,29 @@ type Model struct {
 	setupCancel context.CancelFunc
 	setupCmd    tea.Cmd
 
-	sharePath       string
-	shareReturnMode screenMode
-	shareExtraCount int
-	shareExpiryIdx  int
-	shareBusy       bool
-	shareDone       int
-	shareTotal      int
-	shareRelPath    string
-	shareResult     ShareResultDTO
-	shareErr        string
-	shareRevoked    bool
-	shareCopied     bool
-	shareCancel     context.CancelFunc
-	shareSeq        int
-	shareCh         chan ShareProgressDTO
-	shareOpCmd      tea.Cmd
-	shareReaderCmd  tea.Cmd
-	shareDeleteCmd  tea.Cmd
+	sharePath         string
+	shareReturnMode   screenMode
+	shareExtraCount   int
+	shareExpiryIdx    int
+	shareBusy         bool
+	shareDone         int
+	shareTotal        int
+	shareRelPath      string
+	shareResult       ShareResultDTO
+	shareErr          string
+	shareRevoked      bool
+	shareCopied       bool
+	shareCopying      bool
+	shareCopyFallback bool
+	shareCopyErr      string
+	shareCopySeq      int
+	shareCancel       context.CancelFunc
+	shareSeq          int
+	shareCh           chan ShareProgressDTO
+	shareOpCmd        tea.Cmd
+	shareReaderCmd    tea.Cmd
+	shareDeleteCmd    tea.Cmd
+	writeClipboard    func(string) (string, error)
 }
 
 var _ tea.Model = Model{}
@@ -1172,6 +1185,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.shareOpCmd = nil
 		m.shareReaderCmd = nil
 		m.shareBusy = false
+		m.resetShareCopy()
 		if msg.cancelled || (msg.err != nil && (errors.Is(msg.err, context.Canceled) || errors.Is(msg.err, context.DeadlineExceeded))) {
 			m.mode = modeShareConfirm
 			m.shareErr = "Share cancelled"
@@ -1193,8 +1207,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.shareResult = msg.result
 		m.shareErr = ""
 		m.shareRevoked = false
-		m.shareCopied = false
 		return m, nil
+	case shareCopyDoneMsg:
+		if msg.seq != m.shareCopySeq || m.mode != modeShareResult {
+			return m, nil
+		}
+		m.shareCopying = false
+		if msg.err == nil {
+			m.shareCopied = true
+			m.shareCopyFallback = false
+			m.shareCopyErr = ""
+			return m, nil
+		}
+		if m.shareBusy || m.shareRevoked || m.shareResult.URL == "" {
+			return m, nil
+		}
+		m.shareCopied = true
+		m.shareCopyFallback = true
+		m.shareCopyErr = truncateRunes(stripTerminalControl(msg.err.Error()), 160)
+		return m, tea.SetClipboard(m.shareResult.URL)
 	case shareDeleteDoneMsg:
 		if msg.seq != m.shareSeq {
 			return m, nil
@@ -1202,6 +1233,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.shareBusy = false
 		m.shareCancel = nil
 		m.shareDeleteCmd = nil
+		m.resetShareCopy()
 		if msg.err != nil {
 			if errors.Is(msg.err, context.Canceled) || errors.Is(msg.err, context.DeadlineExceeded) {
 				m.shareErr = "Revoke cancelled"
@@ -1212,7 +1244,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.shareRevoked = true
 		m.shareErr = ""
-		m.shareCopied = false
 		return m, nil
 	case tickMsg:
 		if m.mode != modeProgress {
@@ -1627,6 +1658,7 @@ func (m Model) updatePaste(content string) (tea.Model, tea.Cmd) {
 		m.shareResult = ShareResultDTO{}
 		m.shareErr = ""
 		m.shareRevoked = false
+		m.resetShareCopy()
 		m.help = false
 		m.mode = modeShareConfirm
 		return m, nil
@@ -1732,23 +1764,48 @@ func (m Model) updateSetupKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 }
 
+// resetShareCopy clears all copy feedback and invalidates any in-flight
+// clipboard command so a stale completion can never mark a newer result
+// as copied.
+func (m *Model) resetShareCopy() {
+	m.shareCopySeq++
+	m.shareCopying = false
+	m.shareCopyFallback = false
+	m.shareCopyErr = ""
+	m.shareCopied = false
+}
+
 // copyShareLink is the single copy path for the c key and for a click on
-// the Link line: both set shareCopied and hand the full URL to the
-// clipboard via tea.SetClipboard.
+// the Link line. It tries the native OS clipboard helper asynchronously;
+// only when that fails does the completion handler fall back to OSC 52
+// (tea.SetClipboard) with a visible warning.
 func (m Model) copyShareLink() (tea.Model, tea.Cmd) {
-	if m.shareBusy || m.shareRevoked || m.shareResult.URL == "" {
+	if m.shareBusy || m.shareRevoked || m.shareResult.URL == "" || m.shareCopying {
 		return m, nil
 	}
-	m.shareCopied = true
-	return m, tea.SetClipboard(m.shareResult.URL)
+	m.shareCopySeq++
+	seq := m.shareCopySeq
+	url := m.shareResult.URL
+	writer := m.writeClipboard
+	if writer == nil {
+		writer = clipboard.Write
+	}
+	m.shareCopying = true
+	m.shareCopied = false
+	m.shareCopyFallback = false
+	m.shareCopyErr = ""
+	return m, func() tea.Msg {
+		method, err := writer(url)
+		return shareCopyDoneMsg{seq: seq, method: method, err: err}
+	}
 }
 
 // updateMouseClick handles a mouse-button press. Bubble Tea mouse
 // coordinates are zero-based (0,0 = upper-left corner), so msg.Y compares
-// directly against the rendered line index. Only a left press on the Link
-// line of the result screen copies; releases arrive as the distinct
-// tea.MouseReleaseMsg type and fall through Update untouched, as do all
-// other modes, buttons, and off-screen coordinates.
+// directly against the rendered line index. A left press anywhere on the
+// visible Link line of the result screen copies; releases arrive as the
+// distinct tea.MouseReleaseMsg type and fall through Update untouched, as
+// do all other modes, buttons, and off-screen coordinates.
 func (m Model) updateMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	if m.mode != modeShareResult || msg.Button != tea.MouseLeft || msg.X < 0 || msg.Y < 0 {
 		return m, nil
@@ -1799,7 +1856,7 @@ func (m Model) updateShareKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.shareRelPath = ""
 			m.shareResult = ShareResultDTO{}
 			m.shareRevoked = false
-			m.shareCopied = false
+			m.resetShareCopy()
 			m.mode = modeShareProgress
 			return m, m.startShareCmd()
 		case "esc":
@@ -1834,6 +1891,7 @@ func (m Model) updateShareKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.shareBusy = false
 			m.shareCancel = nil
 			m.shareDeleteCmd = nil
+			m.resetShareCopy()
 			m.mode = m.shareReturnMode
 			if m.mode != modeHome && m.mode != modeList {
 				m.mode = modeHome
@@ -1851,7 +1909,7 @@ func (m Model) updateShareKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.shareCancel = cancel
 			m.shareBusy = true
 			m.shareErr = ""
-			m.shareCopied = false
+			m.resetShareCopy()
 			sharedKey := m.shareResult.Key
 			b := m.backend
 			cmd := func() tea.Msg {
@@ -3097,21 +3155,26 @@ func (m Model) shareLinkBase() string {
 // shareLinkLine renders the result link without printing the full URL: the
 // visible text is "Link: <basename>" plus a short hint, and (while the link
 // is live) the basename carries an OSC 8 hyperlink to the full URL so
-// Ctrl+Click opens it (handled by the terminal). After a copy via the c
-// key or a click on this line the hint reads "✓ Copied — paste it anywhere".
-// The visible text is truncated to the terminal width
-// with the ANSI-aware ansi.Truncate before any escape sequences are added,
-// so a narrow terminal can never cut an escape sequence in half.
-// shareLinkLine also returns the visible column range [colStart, colEnd)
-// of the basename hyperlink text, for mouse hit-testing.
+// Ctrl+Click opens it (handled by the terminal). After a native copy the
+// hint reads "✓ Copied — paste it anywhere"; after an OSC 52 fallback it
+// reads "✓ Copy sent to terminal" so a failed paste is not promised.
+// The visible text is truncated to the terminal width with the
+// ANSI-aware ansi.Truncate before any escape sequences are added, so a
+// narrow terminal can never cut an escape sequence in half.
+// shareLinkLine also returns the clickable column range [colStart, colEnd)
+// of the whole visible Link line (the click target is the entire line).
 func (m Model) shareLinkLine(w int) (string, int, int) {
 	prefix := "Link: "
 	suffix := " (Ctrl+Click to open)"
-	if m.shareCopied {
-		suffix = " ✓ Copied — paste it anywhere"
-	}
-	if m.shareRevoked {
+	switch {
+	case m.shareRevoked:
 		suffix = " (revoked)"
+	case m.shareCopying:
+		suffix = " (copying…)"
+	case m.shareCopied && m.shareCopyFallback:
+		suffix = " ✓ Copy sent to terminal"
+	case m.shareCopied:
+		suffix = " ✓ Copied — paste it anywhere"
 	}
 	avail := w - ansi.StringWidth(prefix) - ansi.StringWidth(suffix)
 	if avail < 8 {
@@ -3122,22 +3185,24 @@ func (m Model) shareLinkLine(w int) (string, int, int) {
 		avail = 1
 	}
 	disp := ansi.Truncate(m.shareLinkBase(), avail, "…")
-	colStart := ansi.StringWidth(prefix)
-	colEnd := colStart + ansi.StringWidth(disp)
+	colEnd := ansi.StringWidth(prefix) + ansi.StringWidth(disp) + ansi.StringWidth(suffix)
+	if w > 0 && colEnd > w {
+		colEnd = w
+	}
 	if m.shareRevoked {
-		return styleGray.Render(ansi.Truncate(prefix+disp+suffix, w, "…")), colStart, colEnd
+		return styleGray.Render(ansi.Truncate(prefix+disp+suffix, w, "…")), 0, colEnd
 	}
 	if m.shareResult.URL == "" {
-		return ansi.Truncate(prefix+disp+suffix, w, "…"), colStart, colEnd
+		return ansi.Truncate(prefix+disp+suffix, w, "…"), 0, colEnd
 	}
 	linkStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6")).Hyperlink(m.shareResult.URL)
-	return prefix + linkStyle.Render(disp) + suffix, colStart, colEnd
+	return prefix + linkStyle.Render(disp) + suffix, 0, colEnd
 }
 
 // shareResultLines builds the result screen lines and reports the index
 // of the Link line (-1 when there is none, e.g. the share-failed screen)
-// plus the visible column range [colStart, colEnd) of the basename
-// hyperlink on that line.
+// plus the clickable visible column range [colStart, colEnd) of the whole
+// Link line.
 // Rendering and mouse hit-testing share this so the click row/columns
 // can never drift from what is on screen.
 func (m Model) shareResultLines() ([]string, int, int, int) {
@@ -3194,8 +3259,18 @@ func (m Model) shareResultLines() ([]string, int, int, int) {
 	if m.shareErr != "" {
 		lines = append(lines, styleRed.Render(truncateRunes(stripTerminalControl(m.shareErr), w)))
 	}
-	if m.shareCopied {
+	if m.shareCopying {
+		lines = append(lines, truncateRunes("Copying to clipboard...", w))
+	}
+	if m.shareCopied && !m.shareCopyFallback {
 		lines = append(lines, styleGreen.Render(truncateRunes("Link copied", w)))
+	}
+	if m.shareCopyFallback {
+		lines = append(lines, styleYellow.Render(truncateRunes("Terminal clipboard fallback (OSC 52) — paste may be empty", w)))
+		if m.shareCopyErr != "" {
+			lines = append(lines, styleYellow.Render(truncateRunes("Clipboard tool: "+m.shareCopyErr, w)))
+		}
+		lines = append(lines, styleGray.Render(truncateRunes("Linux: install wl-clipboard (Wayland) or xclip/xsel (X11)", w)))
 	}
 	lines = append(lines, m.separatorLine())
 	lines = append(lines, truncateRunes("c copy link  d revoke link  esc back", w))

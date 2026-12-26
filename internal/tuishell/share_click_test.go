@@ -1,7 +1,6 @@
 package tuishell
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 
@@ -60,23 +59,35 @@ func TestShareResultClickLinkLineCopies(t *testing.T) {
 	if linkRow != row {
 		t.Fatalf("shareResultLines Link row = %d, view Link row = %d", linkRow, row)
 	}
-	if colStart < 0 || colEnd <= colStart {
-		t.Fatalf("shareResultLines Link cols = [%d,%d), want a non-empty basename range", colStart, colEnd)
+	if colStart != 0 || colEnd <= 0 {
+		t.Fatalf("shareResultLines Link cols = [%d,%d), want [0,%d) whole line", colStart, colEnd, colEnd)
 	}
 	plain := stripANSIForTest(viewOf(m))
 	if !strings.Contains(plain, "(Ctrl+Click to open)") {
 		t.Fatalf("result view missing Ctrl+Click hint before click:\n%s", plain)
 	}
-	// Only a click inside the visible basename hyperlink range copies.
-	m, cmd := clickForTest(t, m, tea.MouseClickMsg{X: colStart, Y: row, Button: tea.MouseLeft})
-	if !m.shareCopied {
-		t.Fatal("shareCopied = false after left click on Link line, want true")
+	// Any left click on the Link line, including the "Link: " prefix, copies.
+	var wrote string
+	m.writeClipboard = func(text string) (string, error) {
+		wrote = text
+		return "test-clipboard", nil
 	}
+	m, cmd := clickForTest(t, m, tea.MouseClickMsg{X: 0, Y: row, Button: tea.MouseLeft})
 	if cmd == nil {
 		t.Fatal("click on Link line returned nil Cmd, want clipboard Cmd")
 	}
-	if got := fmt.Sprint(cmd()); !strings.Contains(got, url) {
-		t.Fatalf("clipboard Cmd Msg = %q, want it to carry full URL %q", got, url)
+	if !m.shareCopying || m.shareCopied {
+		t.Fatalf("after click copying=%v copied=%v, want true/false", m.shareCopying, m.shareCopied)
+	}
+	m, fallback := completeCopyForTest(t, m, cmd)
+	if fallback != nil {
+		t.Fatal("native copy success returned fallback Cmd, want nil")
+	}
+	if wrote != url {
+		t.Fatalf("clipboard writer got %q, want full URL %q", wrote, url)
+	}
+	if !m.shareCopied {
+		t.Fatal("shareCopied = false after copy completed, want true")
 	}
 	raw := viewOf(m)
 	if !strings.Contains(raw, "\x1b]8;;"+url+"\x07") {
@@ -97,6 +108,7 @@ func TestShareResultClicksElsewhereDoNothing(t *testing.T) {
 	f := newFakeBackend()
 	m := driveToShareResultForTest(t, f)
 	row := linkRowForTest(t, m)
+	_, _, _, linkColEnd := m.shareResultLines()
 	lines := strings.Split(stripANSIForTest(viewOf(m)), "\n")
 	keyRow := -1
 	for i, line := range lines {
@@ -120,6 +132,7 @@ func TestShareResultClicksElsewhereDoNothing(t *testing.T) {
 		{"release on Link", tea.MouseReleaseMsg{X: 0, Y: row, Button: tea.MouseLeft}},
 		{"negative Y", tea.MouseClickMsg{X: 0, Y: -1, Button: tea.MouseLeft}},
 		{"negative X on Link", tea.MouseClickMsg{X: -3, Y: row, Button: tea.MouseLeft}},
+		{"past right edge of Link", tea.MouseClickMsg{X: linkColEnd, Y: row, Button: tea.MouseLeft}},
 		{"Y far off screen", tea.MouseClickMsg{X: 0, Y: 9999, Button: tea.MouseLeft}},
 	}
 	for _, tc := range cases {
@@ -174,11 +187,12 @@ func TestShareResultCopyKeyChangesSuffixLikeClick(t *testing.T) {
 	f := newFakeBackend()
 	m := driveToShareResultForTest(t, f)
 	m, cmd := press(t, m, "c")
-	if cmd == nil {
-		t.Fatal("c on result returned nil Cmd, want clipboard Cmd")
+	m, fallback := completeCopyForTest(t, m, cmd)
+	if fallback != nil {
+		t.Fatal("native copy returned fallback Cmd, want nil")
 	}
 	if !m.shareCopied {
-		t.Fatal("shareCopied = false after c, want true")
+		t.Fatal("shareCopied = false after c completed, want true")
 	}
 	plain := stripANSIForTest(viewOf(m))
 	if !strings.Contains(plain, "✓ Copied — paste it anywhere") {
@@ -198,13 +212,16 @@ func TestShareResultClickNarrowWidth(t *testing.T) {
 		t.Fatalf("narrow result MouseMode = %v, want %v", got, tea.MouseModeCellMotion)
 	}
 	row := linkRowForTest(t, m)
-	_, _, colStart, _ := m.shareResultLines()
-	m, cmd := clickForTest(t, m, tea.MouseClickMsg{X: colStart, Y: row, Button: tea.MouseLeft})
-	if !m.shareCopied {
-		t.Fatal("shareCopied = false after click at width 24, want true")
-	}
+	m, cmd := clickForTest(t, m, tea.MouseClickMsg{X: 0, Y: row, Button: tea.MouseLeft})
 	if cmd == nil {
 		t.Fatal("click at width 24 returned nil Cmd, want clipboard Cmd")
+	}
+	m, fallback := completeCopyForTest(t, m, cmd)
+	if fallback != nil {
+		t.Fatal("native copy at width 24 returned fallback Cmd, want nil")
+	}
+	if !m.shareCopied {
+		t.Fatal("shareCopied = false after click at width 24 completed, want true")
 	}
 	limit := m.effectiveWidth()
 	for _, line := range strings.Split(viewOf(m), "\n") {

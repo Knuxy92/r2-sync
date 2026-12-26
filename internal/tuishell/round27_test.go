@@ -287,19 +287,28 @@ func TestMissingObjMarkerInListAndDiff(t *testing.T) {
 	}
 }
 
-func TestShareClickOutsideBasenameRangeNoCopy(t *testing.T) {
+func TestShareClickOutsideLinkLineNoCopy(t *testing.T) {
 	f := newFakeBackend()
 	m := driveToShareResultForTest(t, f)
 	_, row, colStart, colEnd := m.shareResultLines()
-	for _, x := range []int{0, colStart - 1, colEnd, colEnd + 30} {
+	if colStart != 0 || colEnd <= 0 {
+		t.Fatalf("Link hit range = [%d,%d), want whole line starting at 0", colStart, colEnd)
+	}
+	for _, x := range []int{-1, colEnd, colEnd + 30} {
 		m2, cmd := clickForTest(t, m, tea.MouseClickMsg{X: x, Y: row, Button: tea.MouseLeft})
-		if cmd != nil || m2.shareCopied {
-			t.Errorf("click at X=%d (range [%d,%d)): copied=%v cmd=%v, want no copy", x, colStart, colEnd, m2.shareCopied, cmd != nil)
+		if cmd != nil || m2.shareCopied || m2.shareCopying {
+			t.Errorf("click at X=%d outside [0,%d): copying=%v copied=%v cmd=%v, want no copy", x, colEnd, m2.shareCopying, m2.shareCopied, cmd != nil)
 		}
 	}
-	m3, cmd := clickForTest(t, m, tea.MouseClickMsg{X: colEnd - 1, Y: row, Button: tea.MouseLeft})
-	if !m3.shareCopied || cmd == nil {
-		t.Fatalf("click inside basename range at X=%d did not copy", colEnd-1)
+	for _, x := range []int{0, colEnd - 1} {
+		m3, cmd := clickForTest(t, m, tea.MouseClickMsg{X: x, Y: row, Button: tea.MouseLeft})
+		if cmd == nil || !m3.shareCopying {
+			t.Fatalf("click inside Link line at X=%d did not start copy", x)
+		}
+		m4, fallback := completeCopyForTest(t, m3, cmd)
+		if !m4.shareCopied || fallback != nil {
+			t.Fatalf("click at X=%d completed copied=%v fallback=%v, want native success", x, m4.shareCopied, fallback != nil)
+		}
 	}
 }
 

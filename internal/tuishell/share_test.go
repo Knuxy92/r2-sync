@@ -545,12 +545,30 @@ func TestMockBackendShareDTO(t *testing.T) {
 func driveToShareResultForTest(t *testing.T, f *fakeBackend) Model {
 	t.Helper()
 	m := dropForTest(t, newFakeHomeModel(t, f), "/tmp/hello.txt")
+	m.writeClipboard = func(string) (string, error) { return "test-clipboard", nil }
 	m, _ = press(t, m, "enter")
 	m = runShareOp(t, m)
 	if m.mode != modeShareResult {
 		t.Fatalf("mode = %v, want shareResult", m.mode)
 	}
 	return m
+}
+
+func completeCopyForTest(t *testing.T, m Model, cmd tea.Cmd) (Model, tea.Cmd) {
+	t.Helper()
+	if cmd == nil {
+		t.Fatal("copy returned nil Cmd, want clipboard Cmd")
+	}
+	msg := cmd()
+	if _, ok := msg.(shareCopyDoneMsg); !ok {
+		t.Fatalf("copy Cmd returned %T, want shareCopyDoneMsg", msg)
+	}
+	updated, next := m.Update(msg)
+	mm, ok := updated.(Model)
+	if !ok {
+		t.Fatalf("Update(%T) returned %T, want Model", msg, updated)
+	}
+	return mm, next
 }
 
 func TestShareResultLinkHyperlinkAndCopyKey(t *testing.T) {
@@ -579,33 +597,73 @@ func TestShareResultLinkHyperlinkAndCopyKey(t *testing.T) {
 	if strings.Contains(plain, "Link copied") {
 		t.Errorf("result view shows Link copied before c:\n%s", plain)
 	}
-	// c copies the full URL through tea.SetClipboard (OSC52 via the program);
-	// executing the Cmd here only yields the internal clipboard message it
-	// carries, which must hold the full URL. No URL may leak into the View.
+	// c copies the full URL through the native clipboard writer first.
+	var wrote string
+	m.writeClipboard = func(text string) (string, error) {
+		wrote = text
+		return "test-clipboard", nil
+	}
 	m, cmd := press(t, m, "c")
-	if cmd == nil {
-		t.Fatal("c on result returned nil Cmd, want clipboard Cmd")
+	m, fallback := completeCopyForTest(t, m, cmd)
+	if fallback != nil {
+		t.Fatal("native copy success returned fallback Cmd, want nil")
 	}
-	msg := cmd()
-	if msg == nil {
-		t.Fatal("clipboard Cmd returned nil Msg")
-	}
-	if got := fmt.Sprint(msg); !strings.Contains(got, url) {
-		t.Fatalf("clipboard Cmd Msg = %q, want it to carry full URL %q", got, url)
+	if wrote != url {
+		t.Fatalf("clipboard writer got %q, want full URL", wrote)
 	}
 	plain = stripANSIForTest(viewOf(m))
-	if !strings.Contains(plain, "Link copied") {
-		t.Fatalf("result view missing Link copied after c:\n%s", plain)
+	if !strings.Contains(plain, "Link copied") || !strings.Contains(plain, "✓ Copied — paste it anywhere") {
+		t.Fatalf("result view missing native copy feedback after c:\n%s", plain)
 	}
 	if strings.Contains(plain, url) {
 		t.Fatalf("full URL leaked into visible view after c:\n%s", plain)
 	}
 	// c again works.
 	m, cmd = press(t, m, "c")
-	if cmd == nil {
-		t.Fatal("second c returned nil Cmd, want clipboard Cmd")
+	m, fallback = completeCopyForTest(t, m, cmd)
+	if fallback != nil || wrote != url {
+		t.Fatalf("second c: wrote=%q fallback=%v, want native success", wrote, fallback != nil)
 	}
-	_ = cmd
+}
+
+func TestShareResultCopyFallbackToOSC52(t *testing.T) {
+	f := newFakeBackend()
+	m := driveToShareResultForTest(t, f)
+	url := m.shareResult.URL
+	m.writeClipboard = func(string) (string, error) {
+		return "", errors.New("no clipboard tool found (install wl-clipboard or xclip)")
+	}
+	m, cmd := press(t, m, "c")
+	// A second copy request while one is in flight is ignored.
+	if _, again := press(t, m, "c"); again != nil {
+		t.Fatal("c while copy in flight returned Cmd, want nil")
+	}
+	if !m.shareCopying || m.shareCopied {
+		t.Fatalf("during native copy copying=%v copied=%v, want true/false", m.shareCopying, m.shareCopied)
+	}
+	m, fallback := completeCopyForTest(t, m, cmd)
+	if fallback == nil {
+		t.Fatal("native failure did not return OSC52 fallback Cmd")
+	}
+	if !m.shareCopied || !m.shareCopyFallback {
+		t.Fatalf("after fallback copied=%v fallback=%v, want true/true", m.shareCopied, m.shareCopyFallback)
+	}
+	plain := stripANSIForTest(viewOf(m))
+	for _, want := range []string{"✓ Copy sent to terminal", "Terminal clipboard fallback (OSC 52)", "no clipboard tool found"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("fallback view missing %q:\n%s", want, plain)
+		}
+	}
+	if strings.Contains(plain, "✓ Copied — paste it anywhere") {
+		t.Errorf("fallback view promises paste success:\n%s", plain)
+	}
+	if strings.Contains(plain, url) {
+		t.Errorf("fallback view leaked full URL:\n%s", plain)
+	}
+	introspect := fallback()
+	if got := fmt.Sprint(introspect); !strings.Contains(got, url) {
+		t.Fatalf("OSC52 fallback Msg = %q, want it to carry full URL", got)
+	}
 }
 
 func TestShareCopyKeyInOtherModesDoesNothing(t *testing.T) {
